@@ -17,6 +17,9 @@ config :fullstack, Fullstack.Repo,
   pool_size: 10,
   port: 5433
 
+# Jobs are inserted but never run automatically; tests drive them explicitly.
+config :fullstack, Oban, testing: :manual
+
 # We don't run a server during test. If one is required,
 # you can enable the server option below.
 config :fullstack, FullstackWeb.Endpoint,

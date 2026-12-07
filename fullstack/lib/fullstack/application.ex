@@ -15,6 +15,7 @@ defmodule Fullstack.Application do
         FullstackWeb.Telemetry,
         Fullstack.Repo,
         {Phoenix.PubSub, name: Fullstack.PubSub},
+        {Oban, Application.fetch_env!(:fullstack, Oban)},
         {Finch, name: Fullstack.Finch},
         FullstackWeb.Endpoint,
         FullstackWeb.ChatPresence,

@@ -23,6 +23,7 @@ defmodule FullstackWeb.ConnCase do
       @endpoint FullstackWeb.Endpoint
 
       use FullstackWeb, :verified_routes
+      use Oban.Testing, repo: Fullstack.Repo
 
       # Import conveniences for testing with connections
       import Plug.Conn
