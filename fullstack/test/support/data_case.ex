@@ -22,6 +22,8 @@ defmodule Fullstack.DataCase do
     quote do
       alias Fullstack.Repo
 
+      use Oban.Testing, repo: Fullstack.Repo
+
       import Ecto
       import Ecto.Changeset
       import Ecto.Query

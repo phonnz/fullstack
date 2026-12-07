@@ -13,6 +13,16 @@ config :fullstack,
   generators: [binary_id: true],
   transactions: [start: true, time_to_generate: 5 * 60_000]
 
+# Durable background jobs. Pruner keeps finished jobs for 7 days; Lifeline
+# rescues jobs orphaned by a crashed node after 30 minutes.
+config :fullstack, Oban,
+  repo: Fullstack.Repo,
+  queues: [default: 5],
+  plugins: [
+    {Oban.Plugins.Pruner, max_age: 7 * 24 * 60 * 60},
+    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)}
+  ]
+
 # Per-host root path rewrite, see FullstackWeb.Plugs.HostRewrite.
 config :fullstack, :host_roots, %{
   "chat.agentson.live" => "/chat",
