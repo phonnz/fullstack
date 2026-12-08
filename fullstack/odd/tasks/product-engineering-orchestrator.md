@@ -90,13 +90,16 @@ Each line gives the ID, its specs, the route and status, and the commit.
   - `filter_parameters` covers webhook fields.
   - Job logging never includes job arguments.
   - Untrusted text enters prompts as delimited data.
-- **U3 — WhatsApp voice notes (rows 8, 14).** Specs S2, S8, S10, S11. Delegated to elixir-expert-developer. Pending.
-  - Read the media fields and download with Twilio authentication, enforcing size and type limits.
-  - Convert OGG/Opus to WAV with ffmpeg.
-  - Add a `Transcriber` behaviour with a MiMo-V2.5-ASR adapter.
-  - The transcription job retries temporary errors and cancels permanent ones.
-  - The transcript enters the conversation.
-- **U5 — `.env.example`.** Spec S9. Inline (parent). Pending.
+- **U3 — WhatsApp voice notes (rows 8, 14).** Specs S2, S8, S10, S11, S12. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`aea9070`); design in L16, evidence in L17 and L18.
+  - The webhook reads `NumMedia`, `MediaUrl0` and `MediaContentType0`. An audio note is recorded and enqueued in U1's intake transaction, so a duplicate `MessageSid` is still a no-op (S11-6). Non-audio media gets an immediate reply.
+  - A transcription job downloads the media with Twilio authentication and enforces size and content-type limits. ffmpeg converts it to MP3 (mono, 16 kHz). WAV would pass MiMo's 10 MB base64 limit after about 3.9 minutes. A configurable maximum duration (default 5 minutes) rejects long recordings with a clear reply (S11-7).
+  - A `Transcriber` behaviour has a MiMo-V2.5-ASR adapter that is separate from `mimo_client.ex`. Model, language (default `auto`) and limits come from config; the key and base URL come from `MIMO_API_KEY` and `MIMO_BASE_URL`.
+  - The transcript is validated (non-empty text within a length limit) before it is used (S10). An empty transcript gets a reply (S11-5).
+  - The job retries temporary errors (timeouts, 5xx) and snoozes on 429 (S11-9, S11-10). It cancels permanent ones with a reply to the sender through U2's outbound queue: unsupported format (S11-3), corrupted audio (S11-4), empty transcript, too long.
+  - The transcript enters the conversation through U1's `InboundWorker`, exactly once per `MessageSid` (A3).
+  - Audio is never stored: temporary files are deleted. Logs carry ids only.
+  - Multiple speakers (S11-8): the documented API returns plain text without speakers, and it is used as is.
+- **U5 — `.env.example`.** Spec S9. Inline (parent). Content ready at `/tmp/claude-1000/s/696480656074/scratchpad/env.example`. It waits for the user to copy it in, because `Edit(.env.*)` is denied; the parent commits it on `feat/whatsapp-voice-notes` afterwards.
   - The user copies the generated file, because `Edit(.env.*)` is denied.
 
 **Blocked 🔧 rows (S8)**
@@ -137,7 +140,8 @@ Each line gives the ID, its specs, the route and status, and the commit.
 | #17 | `feat/oban-foundation` ← `docs/orchestrator-assessment` | `ab735da`, `41c3b5a` |
 | #18 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9`, `90e37c8` (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
 | #19 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b`, `a0a67a4` (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
-| U4 | `feat/privacy-telemetry-guardrails` ← `feat/whatsapp-durable-outbound` | `a1c9670` and the docs commit after it (1,239 changed lines: code 349, tests 830, docs 60; `size:exception`) |
+| #20 | `feat/privacy-telemetry-guardrails` ← `feat/whatsapp-durable-outbound` | `a1c9670`, `77aff26` (1,239 changed lines: code 349, tests 830, docs 60; `size:exception`) |
+| U3 | `feat/whatsapp-voice-notes` ← `feat/privacy-telemetry-guardrails` | `aea9070` and the docs commit after it; U5 joins this branch |
 
 ## Log
 
@@ -1097,3 +1101,75 @@ go ahead with U2 when U1 is done
     - Unicode confusables and zero-width characters inside the tag are not neutralized (hygiene, not a guarantee).
     - Oban logs invalid worker return shapes itself.
     - `To` and `Address` over-filter by substring.
+- **L16 (2026-12-08) — U3 design (parent; the writer may deviate if it records why).**
+  - **Webhook:** the controller (twilio_webhook_controller.ex:30) passes only From, Body and MessageSid today. It adds the media fields, and `receive_message/1` takes an optional media map.
+  - **Intake:** an audio note follows U1's transaction (dedupe row, identity, commands, active conversation) and inserts a `TranscriptionWorker` job. The job args are ids plus the media URL and content type, with no credentials.
+  - **Handoff to the conversation:**
+    - On success, one transaction sets a new `transcribed_at` marker on the inbound row (only when it is null) and inserts U1's `InboundWorker` job with the transcript as its text.
+    - A retried transcription job therefore never enqueues the text twice, and the existing `forwarded_at` marker keeps the forward idempotent.
+  - **Audio:**
+    - The download uses Req with basic auth. Req drops the auth header on a redirect to another host, which is how Twilio media redirects to storage.
+    - ffprobe reads the duration and ffmpeg converts to MP3 at 64 kbps; 5 minutes is about 3.2 MB as base64. Both work on temp files deleted in `after`.
+    - The local ffmpeg has libmp3lame and libopus. The production image has no ffmpeg (L4); that belongs to the production plan.
+    - Tests can generate a short OGG/Opus fixture with ffmpeg, so no binary fixtures need committing.
+  - **ASR:**
+    - The request follows L6 (`input_audio` data URL, `asr_options.language`, `api-key` header). The response is assumed to be OpenAI-compatible (`choices[0].message.content`), since it is undocumented (L6).
+    - Anything else is `:invalid_response`. 2K output tokens is roughly 10 minutes of speech, so a 5-minute limit leaves margin.
+  - **Replies:** new notice keys in U2's ledger (voice failed, voice too long, unsupported media), sent through the outbound queue. The text-only reply changes to mention voice notes.
+  - **Risk A4:** Spanish is unverified for MiMo ASR, and checking it live needs the user's API key. That is the user's decision (no live calls without authorization).
+- **L17 (2026-12-08) — U3 writer evidence (elixir-expert-developer; uncommitted, verification pending).**
+  - **Deviations from L16:**
+    1. Text sent with media stays text. That keeps captions working as before.
+    2. A fourth notice, `voice_empty`.
+    3. `Twilio.download_media` sends credentials only to https `api.twilio.com` (`:media_hosts`), because the URL comes from a webhook parameter.
+    4. ffprobe must find an allow-listed container with an audio stream. Both tools run with `-protocol_whitelist file`.
+    5. The default base URL is the subscription endpoint `MimoClient` already uses; the ASR docs show `api.xiaomimimo.com/v1`.
+    6. Control characters are dropped from transcripts; a NUL breaks `Oban.insert`.
+    7. A missing identity is cancelled downstream by `InboundWorker`.
+  - **Opinion:**
+    - The `transcribed_at` + `InboundWorker` handoff is the right seam.
+    - The transcript stays in the job args for 7 days (Pruner). N9 should move it to a column.
+    - ffmpeg has no OS-level kill. It is bounded by the 16 MB cap and the 3-minute job timeout.
+  - **RED then GREEN:**
+    - `Audio`: 12/12 RED, then GREEN.
+    - `MimoASR`: 11/11 RED, then GREEN.
+    - `Transcription`: 11/11 RED, then GREEN.
+    - `download_media`: 5/11 RED, then GREEN.
+    - Voice notices: 1/3 RED, then GREEN.
+    - `receive_message` with media: 6/11 RED, then GREEN.
+    - The worker and the controller were written with the intake, so they have no RED of their own. Mutation checks stand in for it: ignoring media fails 2 tests, a handoff without the marker 3, disabled notices 11, a kept tmp dir 4, any media host allowed 1, ASR timeout not retried 3, voice ignored at intake 4.
+  - **Tests:**
+    - Channels, transcription and webhook: 184 tests, 0 failures. The parent re-ran them with the same result.
+    - Full suite: 1069 tests, 0 failures.
+    - Warnings: 4, the baseline.
+    - The migration rolls back and re-applies.
+  - **Differential against `77aff26`:** signed text, duplicate, command, empty, image, unsigned, missing-`From` and cap requests give the same TwiML, jobs and rows. The only difference is the intended text-only wording: "For now I can only read text messages and voice notes. Please send your answer as text or as a voice note."
+  - **Config:**
+    - `config :fullstack, Fullstack.Transcription`: adapter, model `mimo-v2.5-asr`, language `auto`, 300 s, 16 MB, 8000 characters.
+    - Queue `whatsapp_transcription: 2`.
+    - Env: `MIMO_API_KEY` and `MIMO_BASE_URL`, read in `runtime.exs` outside prod. No new variables.
+    - The host needs `ffmpeg` and `ffprobe`.
+  - **Gaps for the user:**
+    - The wording of the replies.
+    - An image sent with a caption is still forwarded as text, without telling the sender the image was ignored.
+    - Spanish is unverified (A4).
+    - The ASR response shape is assumed.
+  - **Risk:**
+    - item 1: a nullable column;
+    - item 2: credentials go to a URL from the webhook; untrusted media goes through ffmpeg;
+    - item 3: the `receive_message/1` input and the reply wording;
+    - item 4: the conditional marker in the handoff;
+    - item 5: a new queue and a host dependency on ffmpeg.
+- **L18 (2026-12-08) — U3 independent verification (elixir-expert-developer, scratch copy and DB): no blockers.**
+  - **Credentials:** 17 hostile media URLs were rejected with no request made. On a redirect to another host, port or scheme, Req sends no `Authorization` header. The 16 MB cap halts a real Finch download with or without `content-length`.
+  - **ffmpeg:** hostile inputs (HLS or concat playlists pointing at `file:///etc/passwd` or http, SDP, DASH, 0 bytes, random bytes, a PNG sent as `audio/ogg`, truncated Opus) are all classified `corrupted` or `unsupported`. A canary listener got 0 hits, and no temp dir was left behind.
+  - **S11:** cases 1 and 3–10 pass end to end through the signed webhook. Three concurrent performs of one job hand off exactly once.
+  - **ASR contract:** the request matches the official doc. The 10,000,000-byte base64 cap is enforced. Malformed responses map to `:invalid_response`.
+  - **Preserved:** 16 signed text and media steps match the base, apart from the intended wording.
+  - **Suites:** focused 184 tests, 0 failures. Full 1,069 tests, 1 failure: the known `ConversationRehydrationTest` flake, which passed 2 of 2 alone.
+  - **Advisories:**
+    - Oban's job-timeout exit skips the `after` cleanup and leaves the ffmpeg OS process running (bounded by the 300 s check). Fix: a Task with a timeout and kill.
+    - Oban's raw job telemetry carries `InboundWorker` args, which hold the transcript or text (since U1). `ObanLogger` does not log them, and they stay in `oban_jobs` for 7 days (N9).
+    - A Twilio redirect to `file://` raises and retries 5 times. A redirect to http is followed without credentials; following https only would close that.
+    - The MiMo block in `runtime.exs` sits under `config_env() != :test`, like the Twilio block above it.
+    - A malformed-JSON error body is retried instead of cancelled.
