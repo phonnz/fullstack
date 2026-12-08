@@ -141,7 +141,7 @@ Each line gives the ID, its specs, the route and status, and the commit.
 | #18 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9`, `90e37c8` (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
 | #19 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b`, `a0a67a4` (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
 | #20 | `feat/privacy-telemetry-guardrails` ← `feat/whatsapp-durable-outbound` | `a1c9670`, `77aff26` (1,239 changed lines: code 349, tests 830, docs 60; `size:exception`) |
-| U3 | `feat/whatsapp-voice-notes` ← `feat/privacy-telemetry-guardrails` | `aea9070` and the docs commit after it; U5 joins this branch |
+| #21 | `feat/whatsapp-voice-notes` ← `feat/privacy-telemetry-guardrails` | `aea9070`, `79a13b4` and this record (2,269 changed lines: code 946, tests 1,188, docs 135; `size:exception`). U5 joins this branch. |
 
 ## Log
 
@@ -1173,3 +1173,12 @@ go ahead with U2 when U1 is done
     - A Twilio redirect to `file://` raises and retries 5 times. A redirect to http is followed without credentials; following https only would close that.
     - The MiMo block in `runtime.exs` sits under `config_env() != :test`, like the Twilio block above it.
     - A malformed-JSON error body is retried instead of cancelled.
+- **L19 (2026-12-08) — status.**
+  - T1, U1, U2, U4 and U3 are delivered in stacked PRs #17–#21 on top of #16 and #15.
+  - U5 waits for the user to copy `.env.example`.
+  - **Open decisions for the user:**
+    - commit the Sentry/PostHog work in the main checkout, which unblocks rows 29, 30, 33, 34 and 39;
+    - the login token in the URL path, which the endpoint's info log prints (L14);
+    - a live check of Spanish against MiMo ASR with the user's key (A4);
+    - the reply wording (L17).
+  - N1–N10 are not authorized yet.
