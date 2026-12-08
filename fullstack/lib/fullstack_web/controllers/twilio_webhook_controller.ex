@@ -5,13 +5,16 @@ defmodule FullstackWeb.TwilioWebhookController do
   Every request must carry a valid `X-Twilio-Signature`; anything else gets
   403 before any side effect. A valid request is answered right away with
   TwiML: empty when the agents will reply later through the relay, or with a
-  short system message (command acknowledgement, cap, unsupported media).
+  short system message (command acknowledgement, cap, unsupported media, or
+  the failure text when the message could not be recorded). The synchronous
+  phase is one transaction (see `Fullstack.Channels.WhatsApp`): an exception
+  in it rolls everything back and answers 500, so Twilio retries the same
+  `MessageSid` as a new message.
   """
   use FullstackWeb, :controller
 
   alias Fullstack.Channels.Twilio
   alias Fullstack.Channels.WhatsApp
-  alias FullstackWeb.WhatsAppLoginController
 
   def whatsapp(conn, _params) do
     params = conn.body_params
@@ -25,7 +28,7 @@ defmodule FullstackWeb.TwilioWebhookController do
 
       true ->
         %{from: params["From"], body: params["Body"], message_sid: params["MessageSid"]}
-        |> WhatsApp.receive_message(login_url: &WhatsAppLoginController.login_url/2)
+        |> WhatsApp.receive_message()
         |> twiml(conn)
     end
   end

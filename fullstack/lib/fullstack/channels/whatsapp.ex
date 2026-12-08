@@ -2,22 +2,37 @@ defmodule Fullstack.Channels.WhatsApp do
   @moduledoc """
   Inbound WhatsApp messages into JidoMarketAgents conversations.
 
-  For each new provider message: resolve (or create) the sender's identity,
-  apply the `/start`, `/nuevo` and `/new` commands, make sure the sender has
-  an active conversation, start its `Relay` (which sends the replies back),
-  and enqueue the text through `Conversations.start_or_resume/3`, the same
-  entry point the web UI uses.
+  For each new provider message, in one database transaction: record the
+  provider message id, resolve (or create) the sender's identity, apply the
+  `/start`, `/nuevo` and `/new` commands, make sure the sender has an active
+  conversation, and insert a `Fullstack.Channels.WhatsApp.InboundWorker` job
+  that forwards the text. The worker starts the conversation's `Relay` (which
+  sends the replies back) and enqueues the text through
+  `Conversations.start_or_resume/3`, the same entry point the web UI uses.
+
+  Because the dedupe row, the identity, the conversation and the job commit
+  together, any error or exception in the synchronous phase leaves nothing
+  behind and Twilio's retry of the same `MessageSid` is processed as new. A
+  duplicate `MessageSid` returns `:noreply` and has no side effect.
 
   Returns `{:reply, text}` when the sender should get an immediate system
-  reply (sent by the webhook as TwiML), or `:noreply` when the answer will
-  come from the agents through the relay.
+  reply (sent by the webhook as TwiML): the new-sender cap, text-only
+  notice, bare-command acknowledgement, and the failure text when the
+  synchronous phase returned an error (its work is rolled back). Returns
+  `:noreply` when the answer will come from the agents through the relay.
+  Exceptions roll the transaction back and propagate, so the webhook
+  answers 500.
+
+  Two first messages of the same new sender are serialized by an advisory
+  lock taken in `Fullstack.Channels.resolve_identity/3`: the second waits for
+  the first to commit and then finds its identity.
   """
   require Logger
 
   alias Fullstack.Accounts.User
   alias Fullstack.Channels
   alias Fullstack.Channels.Identity
-  alias Fullstack.Channels.WhatsApp.Relay
+  alias Fullstack.Channels.WhatsApp.InboundWorker
   alias Fullstack.JidoMarketAgents.Conversations
   alias Fullstack.Repo
 
@@ -30,62 +45,77 @@ defmodule Fullstack.Channels.WhatsApp do
 
   @type inbound :: %{from: String.t(), body: String.t() | nil, message_sid: String.t()}
 
-  @doc """
-  Handles one inbound message. `opts` must include `:login_url`, a function
-  `(user, conversation_id) -> url` used by the relay for stage results.
-  """
-  @spec receive_message(inbound(), keyword()) :: {:reply, String.t()} | :noreply
-  def receive_message(%{from: from, message_sid: sid} = inbound, opts) do
-    case Channels.record_inbound(@channel, sid) do
-      :duplicate -> :noreply
-      :new -> handle_new(from, inbound[:body] || "", opts)
+  @doc "The text asking the sender to resend a message that could not be processed."
+  @spec failure_text() :: String.t()
+  def failure_text, do: @failure_text
+
+  @doc "Handles one inbound message."
+  @spec receive_message(inbound()) :: {:reply, String.t()} | :noreply
+  def receive_message(%{from: from, message_sid: sid} = inbound) do
+    case Repo.transaction(fn -> intake(from, sid, inbound[:body] || "") end) do
+      {:ok, reply} ->
+        reply
+
+      {:error, {:failed, step, reason}} ->
+        Logger.error(
+          "WhatsApp inbound message failed at #{step}: #{inspect(error_label(reason))}"
+        )
+
+        {:reply, @failure_text}
     end
   end
 
-  defp handle_new(from, body, opts) do
+  defp intake(from, sid, body) do
+    case Channels.record_inbound(@channel, sid) do
+      :duplicate -> :noreply
+      :new -> handle_new(from, sid, body)
+    end
+  end
+
+  defp handle_new(from, sid, body) do
     case Channels.resolve_identity(@channel, from) do
       {:ok, identity} ->
-        handle_command(identity, Channels.parse_command(body), opts)
+        handle_command(identity, sid, Channels.parse_command(body))
 
       {:error, :new_user_cap_reached} ->
         {:reply, @cap_text}
 
       {:error, reason} ->
-        failure(:resolve_identity, reason)
+        abort(:resolve_identity, reason)
     end
   end
 
-  defp handle_command(identity, {:new_conversation, ""}, _opts) do
+  defp handle_command(identity, _sid, {:new_conversation, ""}) do
     case Channels.set_active_conversation(identity, nil) do
       {:ok, _identity} -> {:reply, @new_conversation_text}
-      {:error, reason} -> failure(:new_conversation, reason)
+      {:error, reason} -> abort(:new_conversation, reason)
     end
   end
 
-  defp handle_command(identity, {:new_conversation, text}, opts) do
+  defp handle_command(identity, sid, {:new_conversation, text}) do
     case Channels.set_active_conversation(identity, nil) do
-      {:ok, identity} -> forward(identity, text, opts)
-      {:error, reason} -> failure(:new_conversation, reason)
+      {:ok, identity} -> enqueue_forward(identity, sid, text)
+      {:error, reason} -> abort(:new_conversation, reason)
     end
   end
 
-  defp handle_command(_identity, {:message, ""}, _opts), do: {:reply, @text_only_text}
-  defp handle_command(identity, {:message, text}, opts), do: forward(identity, text, opts)
+  defp handle_command(_identity, _sid, {:message, ""}), do: {:reply, @text_only_text}
+  defp handle_command(identity, sid, {:message, text}), do: enqueue_forward(identity, sid, text)
 
-  # The relay subscribes before start_or_resume/3 enqueues the text, so no
-  # reply can be broadcast before it listens.
-  defp forward(identity, text, opts) do
+  defp enqueue_forward(identity, sid, text) do
     with {:ok, conversation_id} <- active_conversation(identity),
-         {:ok, _relay} <-
-           Relay.ensure_started(conversation_id,
-             to: identity.external_id,
-             login_url_fun: login_url_fun(identity.user_id, Keyword.fetch!(opts, :login_url))
-           ),
-         {:ok, _record} <-
-           Conversations.start_or_resume(identity.user_id, text, conversation_id) do
+         {:ok, _job} <-
+           %{
+             message_sid: sid,
+             identity_id: identity.id,
+             conversation_id: conversation_id,
+             text: text
+           }
+           |> InboundWorker.build()
+           |> Oban.insert() do
       :noreply
     else
-      {:error, reason} -> failure(:forward, reason)
+      {:error, reason} -> abort(:forward, reason)
     end
   end
 
@@ -98,20 +128,46 @@ defmodule Fullstack.Channels.WhatsApp do
 
   defp active_conversation(%Identity{active_conversation_id: id}), do: {:ok, id}
 
-  # Loads the user when the link is built, so the token is bound to the
-  # user's current email. A deleted user gets no link (the relay then sends
-  # the notice without one) instead of crashing the relay.
-  defp login_url_fun(user_id, login_url) do
+  defp abort(step, reason), do: Repo.rollback({:failed, step, reason})
+
+  @doc """
+  Reduces an error reason to a value that is safe to log and to store in a
+  job: reasons can embed changesets or structs that hold the message text or
+  credentials, so only atoms and changeset field names are kept.
+  """
+  @spec error_label(term()) :: atom() | {atom(), [atom()]}
+  def error_label(%Ecto.Changeset{errors: errors}), do: {:invalid, Keyword.keys(errors)}
+  def error_label(reason) when is_atom(reason), do: reason
+  def error_label({reason, _detail}) when is_atom(reason), do: reason
+  def error_label(_reason), do: :error
+
+  @doc """
+  The function the relay uses to build a stage-result link. It loads the
+  user when the link is built, so the token is bound to the user's current
+  email. A deleted user gets no link (the relay then sends the notice without
+  one) instead of crashing the relay. The URL builder comes from
+  `config :fullstack, Fullstack.Channels.WhatsApp, login_url: {module, function}`
+  and raises `ArgumentError` when it is missing.
+  """
+  @spec login_url_fun(Ecto.UUID.t()) :: (Ecto.UUID.t() -> String.t() | nil)
+  def login_url_fun(user_id) do
+    {module, function} = login_url_builder!()
+
     fn conversation_id ->
       case Repo.get(User, user_id) do
-        %User{} = user -> login_url.(user, conversation_id)
+        %User{} = user -> apply(module, function, [user, conversation_id])
         nil -> nil
       end
     end
   end
 
-  defp failure(step, reason) do
-    Logger.error("WhatsApp inbound message failed at #{step}: #{inspect(reason)}")
-    {:reply, @failure_text}
+  # The web layer owns login URLs; it is injected as an `{module, function}`
+  # (arity 2: user, conversation id) so this context does not depend on it.
+  defp login_url_builder! do
+    :fullstack
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:login_url) ||
+      raise ArgumentError,
+            "missing config :fullstack, #{inspect(__MODULE__)}, login_url: {module, function}"
   end
 end

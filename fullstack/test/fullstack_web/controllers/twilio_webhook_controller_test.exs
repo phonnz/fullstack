@@ -6,12 +6,14 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
   alias Fullstack.Accounts.User
   alias Fullstack.Repo
   alias Fullstack.Channels.{Identity, InboundMessage, Twilio}
+  alias Fullstack.Channels.WhatsApp.InboundWorker
   alias Fullstack.JidoMarketAgents.{ConversationSupervisor, MessageBufferSupervisor}
   alias Fullstack.JidoMarketAgents.Conversations.Record
 
   @path "/webhooks/twilio/whatsapp"
   @from "whatsapp:+5215512345678"
   @registry Fullstack.JidoMarketAgents.ConversationRegistry
+  @failure_text "Something went wrong on our side. Please send your message again."
 
   # Every LLM role fails, so the pipeline answers with its error message
   # without any network call.
@@ -129,6 +131,23 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
       assert response_content_type(conn, :xml)
 
       identity = identity()
+      conversation_id = identity.active_conversation_id
+
+      # The forward is a durable job: nothing runs until the worker does.
+      assert_enqueued(
+        worker: InboundWorker,
+        queue: "whatsapp_inbound",
+        args: %{
+          "message_sid" => "SM1",
+          "identity_id" => identity.id,
+          "conversation_id" => conversation_id,
+          "text" => "I sell coffee in Puebla"
+        }
+      )
+
+      assert Registry.lookup(@registry, {:whatsapp_relay, conversation_id}) == []
+      assert %{success: 1, failure: 0} = Oban.drain_queue(queue: :whatsapp_inbound)
+
       assert Repo.get!(User, identity.user_id).email == "wa-5215512345678@whatsapp.invalid"
       assert %Record{user_id: user_id} = Repo.get!(Record, identity.active_conversation_id)
       assert user_id == identity.user_id
@@ -161,6 +180,20 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
       assert Repo.aggregate(InboundMessage, :count) == 1
     end
 
+    test "a duplicate webhook produces one job and one forward (S11 case 6)", %{conn: conn} do
+      signed_post(conn, params("I sell coffee", "SM1"))
+      duplicate = signed_post(build_conn(), params("I sell coffee", "SM1"))
+
+      assert response(duplicate, 200) ==
+               ~s(<?xml version="1.0" encoding="UTF-8"?><Response></Response>)
+
+      assert [_one_job] = all_enqueued(worker: InboundWorker)
+      assert %{success: 1} = Oban.drain_queue(queue: :whatsapp_inbound)
+      assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+
+      assert user_messages(identity().active_conversation_id) == ["I sell coffee"]
+    end
+
     test "a bare /start, /nuevo or /new clears the active conversation and acknowledges it",
          %{conn: conn} do
       signed_post(conn, params("first", "SM1"))
@@ -171,6 +204,8 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
         assert response(conn, 200) =~ "<Message>Started a new conversation."
         assert identity().active_conversation_id == nil
       end
+
+      assert [_only_the_first] = all_enqueued(worker: InboundWorker)
 
       assert Repo.aggregate(Record, :count) == 1
     end
@@ -192,6 +227,8 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
 
       assert response(conn, 200) =~ "<Message>For now I can only read text messages."
       assert identity().active_conversation_id == nil
+      assert Repo.aggregate(InboundMessage, :count) == 1
+      refute_enqueued(worker: InboundWorker)
     end
 
     test "a new sender over the hourly cap is told to retry and nothing is created",
@@ -204,6 +241,7 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
       assert response(conn, 200) =~ "<Message>We are receiving many new conversations"
       assert Repo.aggregate(User, :count) == users
       assert Repo.aggregate(Identity, :count) == 0
+      refute_enqueued(worker: InboundWorker)
     end
 
     test "a signed request without From or MessageSid is rejected", %{conn: conn} do
@@ -212,5 +250,80 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
       assert response(conn, 400) == ""
       assert Repo.aggregate(InboundMessage, :count) == 0
     end
+  end
+
+  describe "atomic synchronous phase" do
+    # DDL is transactional in Postgres, so these triggers disappear with the
+    # test's sandbox transaction.
+    defp fail_on(table, event, error) do
+      name = "fail_#{table}_#{event}"
+
+      Repo.query!("""
+      CREATE FUNCTION #{name}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN #{error}; END $$
+      """)
+
+      Repo.query!(
+        "CREATE TRIGGER #{name} BEFORE #{event} ON #{table} FOR EACH ROW EXECUTE FUNCTION #{name}()"
+      )
+
+      name
+    end
+
+    defp heal(table, name), do: Repo.query!("DROP TRIGGER #{name} ON #{table}")
+
+    test "a crash in the synchronous phase leaves nothing behind and the retry is processed",
+         %{conn: conn} do
+      users = Repo.aggregate(User, :count)
+      trigger = fail_on("jido_conversations", "INSERT", "RAISE EXCEPTION 'boom'")
+
+      assert_error_sent 500, fn -> signed_post(conn, params("I sell coffee", "SM1")) end
+
+      assert Repo.aggregate(InboundMessage, :count) == 0
+      assert Repo.aggregate(Identity, :count) == 0
+      assert Repo.aggregate(User, :count) == users
+      assert Repo.aggregate(Record, :count) == 0
+      refute_enqueued(worker: InboundWorker)
+
+      heal("jido_conversations", trigger)
+      retry = signed_post(build_conn(), params("I sell coffee", "SM1"))
+
+      assert response(retry, 200) =~ "<Response></Response>"
+      assert Repo.aggregate(InboundMessage, :count) == 1
+      assert [_job] = all_enqueued(worker: InboundWorker)
+    end
+
+    test "an error tuple in the synchronous phase rolls back and replies with the failure text",
+         %{conn: conn} do
+      users = Repo.aggregate(User, :count)
+
+      trigger =
+        fail_on(
+          "channel_identities",
+          "UPDATE",
+          "RAISE foreign_key_violation USING CONSTRAINT = 'channel_identities_active_conversation_id_fkey'"
+        )
+
+      conn = signed_post(conn, params("I sell coffee", "SM1"))
+
+      assert response(conn, 200) =~ "<Message>#{@failure_text}</Message>"
+      assert Repo.aggregate(InboundMessage, :count) == 0
+      assert Repo.aggregate(Identity, :count) == 0
+      assert Repo.aggregate(User, :count) == users
+      assert Repo.aggregate(Record, :count) == 0
+      refute_enqueued(worker: InboundWorker)
+
+      heal("channel_identities", trigger)
+      retry = signed_post(build_conn(), params("I sell coffee", "SM1"))
+
+      assert response(retry, 200) =~ "<Response></Response>"
+      assert [_job] = all_enqueued(worker: InboundWorker)
+    end
+  end
+
+  defp user_messages(conversation_id) do
+    for message <- Fullstack.JidoMarketAgents.Conversations.list_messages(conversation_id),
+        to_string(message.role) == "user",
+        do: message.content
   end
 end
