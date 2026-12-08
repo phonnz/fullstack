@@ -1,6 +1,8 @@
 defmodule Fullstack.JidoMarketAgentsTest do
   use ExUnit.Case, async: false
 
+  alias Fullstack.JidoMarketAgents.UntrustedText
+
   alias Fullstack.JidoMarketAgents
   alias Fullstack.JidoMarketAgents.Agents.{MarketResearcher, MarketValidator}
 
@@ -125,8 +127,9 @@ defmodule Fullstack.JidoMarketAgentsTest do
 
   defp stub_mimo(responses, message, content) do
     owner = self()
-    Agent.update(responses, &Map.put(&1, message, {owner, content}))
-    [%{"role" => "user", "content" => message}]
+    framed = UntrustedText.wrap(message)
+    Agent.update(responses, &Map.put(&1, framed, {owner, content}))
+    [%{"role" => "user", "content" => framed}]
   end
 
   defp stub_mimo_response(responses, message, body) do
@@ -510,7 +513,7 @@ defmodule Fullstack.JidoMarketAgentsTest do
         assert data.initial_budget == "300 euros"
         assert data.product_price == "70 euros"
         assert_receive {:mimo_request, request}
-        assert List.last(request["messages"])["content"] == message
+        assert List.last(request["messages"])["content"] == UntrustedText.wrap(message)
         assert request["model"] == "mimo-v2.6-pro"
         assert request["thinking"] == %{"type" => "disabled"}
         assert request["max_completion_tokens"] == 1024

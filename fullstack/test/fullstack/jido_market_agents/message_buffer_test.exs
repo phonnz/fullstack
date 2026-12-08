@@ -19,6 +19,7 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
   alias Fullstack.JidoMarketAgents.Conversation
   alias Fullstack.JidoMarketAgents.MessageBuffer
   alias Fullstack.JidoMarketAgents.MessageBufferSupervisor
+  alias Fullstack.JidoMarketAgents.UntrustedText
 
   @debounce_ms Application.compile_env!(:fullstack, Fullstack.JidoMarketAgents)[:debounce_ms]
   @registry Fullstack.JidoMarketAgents.ConversationRegistry
@@ -40,9 +41,11 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
   # a merged "\n\n"-joined string as `message`, and MarketValidator sends
   # that exact string as the last user message's content to MIMO, matching
   # on the merged string itself is a direct, non-brittle proof of the join.
+  # The validator frames the user text as delimited data, so the key is the
+  # framed form.
   defp stub_mimo(responses, message, content) do
     owner = self()
-    Agent.update(responses, &Map.put(&1, message, {owner, content}))
+    Agent.update(responses, &Map.put(&1, UntrustedText.wrap(message), {owner, content}))
   end
 
   setup_all do
@@ -99,7 +102,8 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
                MessageBuffer.append(user_id, conversation_id, "third")
 
       assert_receive {:mimo_request, %{"messages" => mimo_messages}}, @debounce_ms + 500
-      assert %{"content" => ^merged} = List.last(mimo_messages)
+      assert %{"content" => content} = List.last(mimo_messages)
+      assert content == UntrustedText.wrap(merged)
     end
   end
 
@@ -138,7 +142,7 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
       # And it does flush a full window after the LAST message, carrying both
       # messages merged — proving nothing was flushed early and lost.
       assert_receive {:mimo_request, %{"messages" => mimo_messages}}, @debounce_ms + 500
-      assert List.last(mimo_messages)["content"] == merged
+      assert List.last(mimo_messages)["content"] == UntrustedText.wrap(merged)
     end
   end
 
@@ -173,8 +177,8 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
 
       contents = Enum.map([msgs_1, msgs_2], &Map.fetch!(List.last(&1), "content"))
 
-      assert merged_a in contents
-      assert merged_b in contents
+      assert UntrustedText.wrap(merged_a) in contents
+      assert UntrustedText.wrap(merged_b) in contents
       refute Enum.any?(contents, &(&1 =~ "b1" and &1 =~ "a1"))
     end
   end
@@ -215,6 +219,76 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
 
       assert_receive {:buffered,
                       %{conversation_id: ^conversation_id, message_count: 2, debounce_ms: ^ms}}
+    end
+  end
+
+  describe "telemetry privacy" do
+    setup do
+      handler_id = "buffer-privacy-#{System.unique_integer([:positive])}"
+      test_pid = self()
+
+      :telemetry.attach_many(
+        handler_id,
+        [
+          [:fullstack, :jido_market_agents, :message, :received],
+          [:fullstack, :jido_market_agents, :buffer, :flushed]
+        ],
+        fn event, measurements, metadata, _ ->
+          send(test_pid, {:telemetry, event, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+    end
+
+    test "message.received carries the size of a text message, never the text" do
+      user_id = unique_user()
+      conversation_id = unique_conversation()
+      cleanup_buffer(user_id)
+      text = "my secret plan, call +5215512345678"
+
+      assert {:ok, :buffered, ^conversation_id} =
+               MessageBuffer.append(user_id, conversation_id, text)
+
+      assert_receive {:telemetry, [:fullstack, :jido_market_agents, :message, :received],
+                      %{pending_count: 1}, metadata}
+
+      assert metadata == %{
+               conversation_id: conversation_id,
+               user_id: user_id,
+               bytes: byte_size(text)
+             }
+    end
+
+    test "message.received carries the key count of a map message, never its values" do
+      user_id = unique_user()
+      conversation_id = unique_conversation()
+      cleanup_buffer(user_id)
+
+      assert {:ok, :buffered, ^conversation_id} =
+               MessageBuffer.append(user_id, conversation_id, %{note: "secret", other: "x"})
+
+      assert_receive {:telemetry, [:fullstack, :jido_market_agents, :message, :received], _,
+                      metadata}
+
+      assert metadata == %{conversation_id: conversation_id, user_id: user_id, map_keys: 2}
+    end
+
+    test "message.received still precedes buffer.flushed for the same conversation" do
+      user_id = unique_user()
+      conversation_id = unique_conversation()
+      cleanup_buffer(user_id)
+
+      MessageBuffer.append(user_id, conversation_id, %{note: "x"})
+
+      assert_receive {:telemetry, [:fullstack, :jido_market_agents, :message, :received], _,
+                      %{conversation_id: ^conversation_id}}
+
+      assert_receive {:telemetry, [:fullstack, :jido_market_agents, :buffer, :flushed],
+                      %{batch_size: 1},
+                      %{conversation_id: ^conversation_id, debounce_ms: @debounce_ms}},
+                     @debounce_ms + 500
     end
   end
 

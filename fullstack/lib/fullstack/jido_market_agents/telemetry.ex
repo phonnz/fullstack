@@ -43,6 +43,16 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
   which is the same class of invisible failure this module exists to
   eliminate.
 
+  ## Privacy
+
+  Telemetry metadata carries ids, counts, sizes and atom labels only. User
+  text, prompts, model responses and phone numbers never travel in it,
+  because every handler (the dev log, a future metrics or analytics
+  backend) receives the same map. `emit/3` enforces this at the single
+  choke point: content-bearing keys are dropped, so a call site that adds
+  one by mistake cannot leak it. `span/3` reduces failure reasons to a
+  label (see `reason_label/1`) and strips arguments from stacktraces.
+
   ## Correlation
 
   Every event carries `:conversation_id` in its metadata. That is the join
@@ -51,6 +61,21 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
   """
 
   @prefix [:fullstack, :jido_market_agents]
+
+  # Metadata keys that hold content rather than ids. Dropped by emit/3.
+  @content_keys [
+    :message,
+    :messages,
+    :payload,
+    :prompt,
+    :response,
+    :raw_response,
+    :content,
+    :body,
+    :text,
+    :transcript,
+    :phone
+  ]
 
   # Stages that are timed with span/3. Each contributes :start, :stop and
   # :exception events, following the convention :telemetry.span/3 uses, so
@@ -115,6 +140,10 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
   process boundaries, so wall-clock order is the only thing that relates
   them.
 
+  Content-bearing metadata keys (message text, payloads, prompts,
+  responses, phone numbers) are dropped before the event is executed, so
+  handlers only ever see ids, counts and labels.
+
   Raises `ArgumentError` if `event` is outside `events/0`, because an
   unadvertised event would be silently inert.
   """
@@ -129,9 +158,26 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
     :telemetry.execute(
       event,
       Map.put_new(measurements, :system_time, System.system_time()),
-      metadata
+      Map.drop(metadata, @content_keys)
     )
   end
+
+  @doc """
+  Reduces a failure reason to a label that is safe to log or emit.
+
+  Atoms stay as they are, an exception becomes its module, and a tuple
+  becomes the label of its first element (`{:parse_failed, body}` becomes
+  `:parse_failed`). Anything else, such as a binary or a map that could
+  hold user or model text, becomes `:redacted`.
+  """
+  @spec reason_label(term()) :: atom()
+  def reason_label(reason) when is_atom(reason), do: reason
+  def reason_label(%{__exception__: true, __struct__: module}), do: module
+
+  def reason_label(reason) when is_tuple(reason) and tuple_size(reason) > 0,
+    do: reason |> elem(0) |> reason_label()
+
+  def reason_label(_reason), do: :redacted
 
   @doc """
   Times `fun` as `stage`, emitting `:start`, then `:stop` or `:exception`.
@@ -140,7 +186,7 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
   point of wrapping these calls:
 
     * `result: :ok` — the stage produced a usable value;
-    * `result: :error` with a `:reason` — the stage RAN TO COMPLETION but
+    * `result: :error` with a `:reason` label — the stage RAN TO COMPLETION but
       produced nothing usable. This is the case that previously vanished:
       an LLM returning an unparseable body is not a crash, so nothing was
       logged, yet no response ever reached the user;
@@ -163,7 +209,11 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
         emit(
           @prefix ++ [stage, :exception],
           %{duration: System.monotonic_time() - start_time},
-          Map.merge(metadata, %{kind: kind, reason: reason, stacktrace: stacktrace})
+          Map.merge(metadata, %{
+            kind: kind,
+            reason: reason_label(reason),
+            stacktrace: without_arguments(stacktrace)
+          })
         )
 
         # Preserve the original stacktrace rather than re-raising from here.
@@ -180,11 +230,26 @@ defmodule Fullstack.JidoMarketAgents.Telemetry do
     end
   end
 
+  # Stacktrace frames of a failed call hold the call's arguments, which
+  # here are user or model text. Only the arity is kept.
+  defp without_arguments(stacktrace) do
+    Enum.map(stacktrace, fn
+      {module, function, args, location} when is_list(args) ->
+        {module, function, length(args), location}
+
+      {function, args, location} when is_list(args) ->
+        {function, length(args), location}
+
+      frame ->
+        frame
+    end)
+  end
+
   # A stage's outcome is read from its return shape. Only the two tuple
   # forms the pipeline actually uses are interpreted; anything else is
   # reported as :ok rather than guessed at, so this never misreports a
   # shape it does not know.
-  defp outcome({:error, reason}), do: %{result: :error, reason: reason}
+  defp outcome({:error, reason}), do: %{result: :error, reason: reason_label(reason)}
   defp outcome({:ok, _value}), do: %{result: :ok}
   defp outcome(:ok), do: %{result: :ok}
   defp outcome({:incomplete, fields}), do: %{result: :ok, missing_fields: fields}

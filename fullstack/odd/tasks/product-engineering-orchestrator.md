@@ -85,7 +85,7 @@ Each line gives the ID, its specs, the route and status, and the commit.
   - Job args carry ids only, and the login link is built at send time. Logs carry ids, statuses and Twilio error codes, never message text or phone numbers.
   - The 1,600-character chunks and the notice texts are unchanged.
   - Out of U2: the 45 s reply wait. It is the message buffer's `debounce_ms: 45_000` (config.exs:42), which the web UI shares.
-- **U4 — Privacy and telemetry guardrails (rows 31 partial, 38, 39 partial).** Specs S8, S12. Delegated to elixir-expert-developer. Pending.
+- **U4 — Privacy and telemetry guardrails (rows 31 partial, 38, 39 partial).** Specs S8, S12. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`a1c9670`); evidence in L14 and L15.
   - Telemetry metadata and logs carry ids only.
   - `filter_parameters` covers webhook fields.
   - Job logging never includes job arguments.
@@ -136,7 +136,8 @@ Each line gives the ID, its specs, the route and status, and the commit.
 | #16 | `docs/orchestrator-assessment` ← `whatsapp-twilio-channel` | `09d43ce` |
 | #17 | `feat/oban-foundation` ← `docs/orchestrator-assessment` | `ab735da`, `41c3b5a` |
 | #18 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9`, `90e37c8` (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
-| U2 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b` and the docs commit after it (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
+| #19 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b`, `a0a67a4` (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
+| U4 | `feat/privacy-telemetry-guardrails` ← `feat/whatsapp-durable-outbound` | `a1c9670` and the docs commit after it (1,239 changed lines: code 349, tests 830, docs 60; `size:exception`) |
 
 ## Log
 
@@ -1059,3 +1060,40 @@ go ahead with U2 when U1 is done
     - **A5:** concurrency 1 serializes sends globally.
     - **A6:** a test-harness ownership error in a parallel relay test.
     - For the production plan: A1, A3 and A5 need a per-conversation lock; A4 could re-queue on credential errors.
+- **L14 (2026-12-08) — U4 writer evidence (elixir-expert-developer; uncommitted, verification pending).**
+  - **Built:**
+    - `message_buffer.ex` emits `bytes`/`map_keys` instead of the raw message.
+    - `AgentTelemetry.emit/3` drops content keys centrally, which also covers `evaluate.ex:210-217`, a file I may not edit. Spans log `reason_label/1` and arity-only stacktraces.
+    - `filter_parameters`: Phoenix matches by case-sensitive substring and its default is `["password", "token"]`. Both are kept, and secrets plus Twilio PII fields are added.
+    - `Fullstack.ObanLogger` logs ids, state, duration and an error label only. Oban's default logger is not attached.
+    - `UntrustedText.wrap/1` (`<untrusted_data>`, with `<` neutralized inside) and `instruction/0` are used by all five agent prompt builders. Parsing is unchanged.
+  - **Opinion:** central redaction in `emit/3` (a denylist, so unknown keys stay visible). Delimiters are a mitigation; output schema validation is the real guard.
+  - **RED, then GREEN:**
+    - telemetry: 9 RED, 28 GREEN;
+    - the `filter_parameters` webhook test failed on `"Body" => "I sell…"`, then passed;
+    - ObanLogger: 6/7 RED, then 7/7;
+    - UntrustedText: 8/8 RED, then GREEN;
+    - agent prompt tests: 12 RED, then 90 GREEN.
+  - **Differential against `a0a67a4`:** the prompts are identical apart from the delimiters and the instruction sentence. 12 of 13 reporter lines are byte-identical; the 13th is the intended payload removal.
+  - **Parent:** three test files outside the writer's surfaces now key their stubs on `UntrustedText.wrap(message)`: `facade_send_message_test.exs`, `conversation_persistence_test.exs`, `jido_market_agents_test.exs`. Full suite: 987 tests, 1 failure: a `ConversationPipelineTest` 100 ms `refute_receive` window that passes 3 of 3 alone and 40/40 as a file (a load flake).
+  - **Gaps:** these files have uncommitted work in the main tree, so U4 cannot edit them:
+    - `conversation.ex:1474,1477` (debug log of the extraction summary);
+    - `conversation.ex:909-911,1721-1728` (`inspect(reason)`);
+    - `mimo_client.ex:49-52,56` (provider error-body excerpt);
+    - `llms/agent_server.ex:26` (logs the question).
+  - **Open decision:** the endpoint's info log prints `/whatsapp/login/:token`, so the single-use 15-minute token reaches logs. Either keep it, or move the token out of the URL.
+  - **Risk:** item 2 (security guards), item 3 (LLM request framing and telemetry metadata shape), item 5 (boot-time handler and config).
+- **L15 (2026-12-08) — U4 independent verification (elixir-expert-developer, scratch copy and DB): no blockers.**
+  - **Telemetry:** a marker in the user text never reached any event, across a provider exit, a function-clause raise, error tuples and a researcher crash. Every event kept `:conversation_id`. The baseline leaked in all 5 scenarios.
+  - **Reporter:** 8 of 53 lines differ, all intended removals.
+  - **`filter_parameters`:** a real signed webhook at debug level shows `[FILTERED]` for all 11 PII fields. The sids stay readable, the webhook returns 200, and a forged signature still returns 403.
+  - **ObanLogger:** 15 failure modes, none leaked the marker. It is the only Oban handler, and `attach/0` is idempotent.
+  - **UntrustedText:** a 40-input fuzz always kept exactly one outer pair of delimiters. The only prompt builders left unwrapped are in files with main-tree work: `llms/client.ex:5-8` (Ollama) and `llms/agent_server.ex:26`.
+  - **Differential:** the model-facing messages match the base apart from the framing; message counts are 3, 2, 2, 2 and 2.
+  - **Suites:** focused 624 tests, 0 failures; full 987 tests, 0 failures, at load average ~1.
+  - **Advisories:**
+    - Ecto debug logs show the phone number.
+    - Elixir's `Task` crash report prints stacktrace args, as at the base.
+    - Unicode confusables and zero-width characters inside the tag are not neutralized (hygiene, not a guarantee).
+    - Oban logs invalid worker return shapes itself.
+    - `To` and `Address` over-filter by substring.
