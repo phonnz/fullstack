@@ -71,6 +71,42 @@ defmodule Fullstack.Channels do
   end
 
   @doc """
+  Whether the transcript of the voice note was already enqueued for its
+  conversation. `{:error, :not_found}` when the message was never recorded.
+  """
+  @spec inbound_transcribed?(String.t(), String.t()) :: {:ok, boolean()} | {:error, :not_found}
+  def inbound_transcribed?(channel, external_id) do
+    case Repo.get_by(InboundMessage, channel: channel, external_id: external_id) do
+      %InboundMessage{transcribed_at: transcribed_at} -> {:ok, transcribed_at != nil}
+      nil -> {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Marks the voice note as transcribed. Returns `{:ok, :marked}` for the call
+  that set the marker and `{:ok, :already}` for every later one, so exactly
+  one caller goes on to enqueue the transcript. Call it in the transaction
+  that enqueues it.
+  """
+  @spec mark_inbound_transcribed(String.t(), String.t()) ::
+          {:ok, :marked | :already} | {:error, :not_found}
+  def mark_inbound_transcribed(channel, external_id) do
+    query =
+      from m in InboundMessage,
+        where:
+          m.channel == ^channel and m.external_id == ^external_id and is_nil(m.transcribed_at)
+
+    case Repo.update_all(query, set: [transcribed_at: DateTime.utc_now(:second)]) do
+      {1, _} ->
+        {:ok, :marked}
+
+      {0, _} ->
+        with {:ok, _transcribed?} <- inbound_transcribed?(channel, external_id),
+             do: {:ok, :already}
+    end
+  end
+
+  @doc """
   Returns the identity of `external_id` on `channel`, creating it and its
   user when the sender is unknown.
 

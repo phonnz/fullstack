@@ -65,3 +65,12 @@ config :fullstack, Fullstack.Channels.Twilio,
   auth_token: "test_auth_token",
   whatsapp_from: "whatsapp:+14155238886",
   req_options: [plug: {Req.Test, Fullstack.Channels.Twilio}, retry: false]
+
+# Speech to text: a fake key and an in-process Req.Test stub, so no test can
+# reach the real MiMo API.
+config :fullstack, Fullstack.Transcription,
+  adapter_opts: [
+    api_key: "test-asr-key",
+    base_url: "https://asr.test/v1",
+    req_options: [plug: {Req.Test, Fullstack.Transcription.MimoASR}, retry: false]
+  ]
