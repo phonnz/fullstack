@@ -16,7 +16,7 @@ Branch: a chain starting from `whatsapp-twilio-channel` (`a2a2424`, PR #15). The
 - **S5 — D1 (Oban).** "Go ahead with D1 but before write an overview of the tasks." The master prompt adds: "Use Oban for durable asynchronous workflows, retries and job scheduling if compatible with the current architecture." and "Persist workflow states and intermediate results. Jobs must be resumable and idempotent."
   - Acceptance (derived from the architecture opinion, L5):
     - Oban `~> 2.24` with the standard migration.
-    - `config :fullstack, Oban` with `repo: Fullstack.Repo` and a single `default` queue.
+    - `config :fullstack, Oban` with `repo: Fullstack.Repo` and a `default` queue. Later units add their own queues (U1: `whatsapp_inbound`).
     - `Oban.Plugins.Pruner`: keep jobs for 7 days.
     - `Oban.Plugins.Lifeline`: rescue stuck jobs after 30 minutes.
     - Supervised right after Repo and PubSub, in every environment.
@@ -74,7 +74,7 @@ Each line gives the ID, its specs, the route and status, and the commit.
 
 - **T0 — Assessment + this document.** Specs S4, S5. Inline (parent). Done (`09d43ce`).
 - **T1 — Oban foundation.** Specs S5, S10. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`ab735da`); evidence in L8.
-- **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated to elixir-expert-developer. Pending.
+- **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`2578fd9`); evidence in L9.
   - Record the inbound message and enqueue the processing job in one transaction, so processing failures retry.
   - System replies (commands, cap) stay immediate TwiML.
 - **U2 — Durable WhatsApp outbound (row 10).** Specs S8, S10. Delegated to elixir-expert-developer. Pending.
@@ -123,6 +123,14 @@ Each line gives the ID, its specs, the route and status, and the commit.
 | N10 | Local end-to-end checklist | — |
 
 **Forecast:** authored lines per unit: T1 ~150, U1 ~250, U2 ~300, U4 ~200, U3 ~500. Each unit is its own PR, stacked on the previous one.
+
+**Pull requests (stacked, each on the previous branch)**
+
+| PR | Branch ← base | Commits |
+|---|---|---|
+| #16 | `docs/orchestrator-assessment` ← `whatsapp-twilio-channel` | `09d43ce` |
+| #17 | `feat/oban-foundation` ← `docs/orchestrator-assessment` | `ab735da`, `41c3b5a` |
+| U1 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9` and the docs commit after it (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
 
 ## Log
 
@@ -944,3 +952,36 @@ When finished commit PR. Then go ahead with all the Upgrades coolaborating with 
   - **Advisories adopted:** the migration is pinned to `Oban.Migration.up(version: 14)`, and `use Oban.Testing` moved above the ConnCase import comment. Rechecked: formatting, rollback and re-migrate, and 17 tests pass.
   - **Advisory for the production plan:** the Oban migration must run before Oban boots in a deployed environment. Fly's release command already runs migrations.
   - **Risk:** item 1 (new reversible migration), item 5 (new dependency; Oban starts in every environment).
+- **L9 (2026-12-08) — U1 evidence (`2578fd9`).**
+  - **RED, written first:** the webhook tests failed 5 of 14:
+    - no job was enqueued;
+    - a crash left the inbound row;
+    - an error tuple left the inbound row;
+    - the bare-command and duplicate cases had no job.
+    The worker tests failed 12 of 12 at compile time; the retry, cancel and final-failure cases have no per-test behavioral RED.
+  - **GREEN, writer:** 56 channel and webhook tests passed, with these behaviors:
+    - a retry after `{:error, :exit}` forwards exactly once;
+    - a second run after success sends nothing;
+    - the final failure sends the resend text with no message text in the log.
+  - **Parent corrections:**
+    - the T1 queue test now asserts `queues[:default] == 5`;
+    - the login URL builder is a config MFA (`config :fullstack, Fullstack.Channels.WhatsApp, login_url: {FullstackWeb.WhatsAppLoginController, :login_url}`), removing the lib→web dependency.
+  - **Verifier, first round:** three blockers.
+    - **M3:** moving the job insert after the commit broke no test.
+    - **M6:** the raise log printed frame arguments, which held the message text.
+    - **Race:** two first messages of one new sender produced a 500.
+  - **Correction batch:**
+    - a NUL-byte body makes `Oban.insert` raise and pins the full rollback;
+    - raise-path frames keep arity only;
+    - `resolve_identity/3` takes `pg_advisory_xact_lock` per sender, replacing the unique-violation recovery that could not work once Postgres aborts the outer transaction;
+    - new test `whatsapp_race_test.exs`: 15 senders, each sending two concurrent first messages.
+  - **Recheck (verifier):** all three FIXED.
+    - Re-applying M3 fails 1 of 4 tests.
+    - Re-applying M6 fails 1 of 15.
+    - Removing the lock fails the race test in 7 of 9 runs; it passed 3 of 3 with the lock.
+    - Tracked tables are at 0 rows after every run.
+  - **Parent re-run:** 67 channel, webhook and Oban tests, 0 failures. Compile warnings: 4, all in files U1 does not touch (`llms/client.ex`, two storybook files, `async_result`).
+  - **Full suite (writer, after the batch):** 906 tests, 0 failures.
+  - **Advisory:** the race test is a probabilistic guard (about 7 in 9 detections).
+  - **Accepted window:** a crash between `start_or_resume/3` and `forwarded_at` re-enqueues the text once (at-least-once). Closing it needs an idempotency key inside `Fullstack.JidoMarketAgents`.
+  - **Risk:** item 1 (nullable `forwarded_at` column, reversible), item 3 (`receive_message/1` lost its `login_url:` option; the webhook controller is the only caller), item 4 (one transaction, the advisory lock, queue concurrency).
