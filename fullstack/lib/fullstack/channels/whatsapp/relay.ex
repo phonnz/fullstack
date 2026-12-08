@@ -1,53 +1,46 @@
 defmodule Fullstack.Channels.WhatsApp.Relay do
   @moduledoc """
-  Forwards one conversation's assistant replies to a WhatsApp sender.
+  Wakes the durable outbound queue for one conversation as soon as it has a
+  reply.
 
   The `Conversation` GenServer only broadcasts on PubSub; this process is the
   WhatsApp listener for one conversation, as the LiveView is the browser's.
-  Every broadcast carries the full message list, so the relay sends the
-  assistant messages after the ones it has already handled (counted, since
-  the list only grows) and never sends one twice.
+  A broadcast is only a wake-up: the relay does not read the broadcast
+  messages (they are in-memory maps without database ids) but calls
+  `Outbound.enqueue_pending/2`, which reads the persisted messages and
+  records those that have no ledger row. The relay never talks to Twilio;
+  `Fullstack.Channels.WhatsApp.OutboundWorker` sends, with retries.
 
-  Plain text is sent as is, split into chunks of at most 1600 characters
-  (Twilio's WhatsApp limit). A stage result (stored as JSON for the web UI)
-  becomes a short notice with a one-time login link to the conversation,
-  built by the `:login_url_fun` the caller passes in.
+  A rate limit broadcast records the `:rate_limited` notice the same way.
 
   Lifecycle: started by `ensure_started/2` under the conversation
   `DynamicSupervisor` as a temporary child and registered as
-  `{:whatsapp_relay, id}` in the conversation registry. It stops after
-  `:idle_timeout_ms` (default 30 minutes) without activity; the next inbound
-  message starts it again. Replies committed while no relay runs are not
-  sent; the web view still shows them.
+  `{:whatsapp_relay, id}` in the conversation registry. It subscribes in
+  `init/1` and then runs one catch-up `enqueue_pending/2`, so a reply
+  committed while no relay ran is not lost. It stops after `:idle_timeout_ms`
+  (default 30 minutes) without activity; the next inbound message starts it
+  again, and the periodic `Fullstack.Channels.WhatsApp.OutboundSweepWorker`
+  covers replies committed while it was stopped.
 
   Order matters: start the relay before enqueueing the inbound message, so
   the reply's broadcast cannot happen before the subscription.
+
+  An enqueue error is logged with ids only and never crashes the relay: the
+  sweep retries it.
   """
   use GenServer, restart: :temporary
   require Logger
 
-  alias Fullstack.Channels.Twilio
-  alias Fullstack.JidoMarketAgents.{Conversation, Conversations, ConversationSupervisor}
+  alias Fullstack.Channels.WhatsApp.Outbound
+  alias Fullstack.JidoMarketAgents.{Conversation, ConversationSupervisor}
 
   @registry Fullstack.JidoMarketAgents.ConversationRegistry
   @default_idle_timeout_ms :timer.minutes(30)
-  @max_chunk 1600
-
-  @stage_results %{
-    "market_research" => "market research",
-    "business_analysis" => "business analysis",
-    "systems_strategy" => "systems strategy",
-    "tech_strategy" => "technology strategy"
-  }
-
-  @rate_limited_text "You are sending messages faster than I can process them. " <>
-                       "I will answer as soon as possible."
 
   @doc """
   Returns the relay of `conversation_id`, starting it when none runs.
 
-  Options: `:to` (the sender's WhatsApp address), `:login_url_fun` (arity 1,
-  receives the conversation id, returns a login URL) and optionally
+  Options: `:identity_id` (the recipient's channel identity) and optionally
   `:idle_timeout_ms`. A running relay keeps its options and has its idle
   timer reset.
   """
@@ -84,32 +77,23 @@ defmodule Fullstack.Channels.WhatsApp.Relay do
   def init(opts) do
     id = Keyword.fetch!(opts, :conversation_id)
 
-    # Baseline before subscribing: a reply committed in between is then
-    # sent with the next broadcast instead of being counted as handled.
-    sent = id |> current_messages() |> assistant_count()
+    # Subscribe before anything else: the caller enqueues the inbound text
+    # only after this returns, so no reply can be broadcast unheard.
     :ok = Conversation.subscribe(id)
 
     state = %{
       conversation_id: id,
-      to: Keyword.fetch!(opts, :to),
-      login_url_fun: Keyword.fetch!(opts, :login_url_fun),
-      idle_timeout_ms: Keyword.get(opts, :idle_timeout_ms, @default_idle_timeout_ms),
-      sent: sent
+      identity_id: Keyword.fetch!(opts, :identity_id),
+      idle_timeout_ms: Keyword.get(opts, :idle_timeout_ms, @default_idle_timeout_ms)
     }
 
-    {:ok, state, state.idle_timeout_ms}
+    {:ok, state, {:continue, :catch_up}}
   end
 
-  # A running conversation answers from memory, the same list its broadcasts
-  # carry. A stopped one rehydrates from the persisted messages when the
-  # inbound message starts it, so those are its baseline.
-  defp current_messages(id) do
-    case Conversation.list_messages(id) do
-      {:ok, messages} -> messages
-      {:error, :conversation_not_found} -> Conversations.list_messages(id)
-    end
-  catch
-    :exit, _ -> Conversations.list_messages(id)
+  @impl true
+  def handle_continue(:catch_up, state) do
+    enqueue_pending(state)
+    {:noreply, state, state.idle_timeout_ms}
   end
 
   @impl true
@@ -117,90 +101,48 @@ defmodule Fullstack.Channels.WhatsApp.Relay do
 
   @impl true
   def handle_info({:rate_limited, _payload}, state) do
-    deliver(state, @rate_limited_text)
+    guarded(state, "rate limited notice", fn ->
+      Outbound.enqueue_notice(state.identity_id, state.conversation_id, :rate_limited)
+    end)
+
     {:noreply, state, state.idle_timeout_ms}
   end
 
   def handle_info({_event, %{messages: messages}}, state) when is_list(messages) do
-    assistants = Enum.filter(messages, &assistant?/1)
-
-    assistants
-    |> Enum.drop(state.sent)
-    |> Enum.each(&deliver_message(state, &1))
-
-    {:noreply, %{state | sent: length(assistants)}, state.idle_timeout_ms}
+    enqueue_pending(state)
+    {:noreply, state, state.idle_timeout_ms}
   end
 
   def handle_info(:timeout, state), do: {:stop, :normal, state}
 
   def handle_info(_message, state), do: {:noreply, state, state.idle_timeout_ms}
 
-  defp assistant_count(messages), do: Enum.count(messages, &assistant?/1)
-
-  defp assistant?(message), do: field(message, :role) in [:assistant, "assistant"]
-
-  defp deliver_message(state, message) do
-    type = message |> field(:metadata) |> field(:type) |> to_string_or_nil()
-
-    case Map.fetch(@stage_results, type) do
-      {:ok, label} ->
-        deliver(state, stage_notice(label, state.login_url_fun.(state.conversation_id)))
-
-      :error ->
-        message |> field(:content) |> text() |> chunk() |> Enum.each(&deliver(state, &1))
-    end
+  defp enqueue_pending(state) do
+    guarded(state, "replies", fn ->
+      Outbound.enqueue_pending(state.identity_id, state.conversation_id)
+    end)
   end
 
-  defp stage_notice(label, url) when is_binary(url),
-    do: "Your #{label} is ready. Open it here (single-use link, valid 15 minutes): #{url}"
-
-  defp stage_notice(label, nil),
-    do: "Your #{label} is ready. Sign in on the web to see it."
-
-  defp deliver(_state, ""), do: :ok
-
-  defp deliver(state, body) do
-    case Twilio.send_whatsapp(state.to, body) do
-      {:ok, _sid} ->
-        :ok
-
+  # Logs ids and the error label only: the reason can hold changesets or
+  # structs with message text.
+  defp guarded(state, what, fun) do
+    case fun.() do
       {:error, reason} ->
-        Logger.error(
-          "WhatsApp relay could not send a message for conversation " <>
-            "#{state.conversation_id}: #{inspect(reason)}"
-        )
+        log_failure(state, what, Fullstack.Channels.WhatsApp.error_label(reason))
+
+      _ok ->
+        :ok
     end
+  rescue
+    exception -> log_failure(state, what, exception.__struct__)
+  catch
+    :exit, _reason -> log_failure(state, what, :exit)
   end
 
-  defp field(map, key) when is_map(map), do: Map.get(map, key, Map.get(map, to_string(key)))
-  defp field(_other, _key), do: nil
-
-  defp to_string_or_nil(nil), do: nil
-  defp to_string_or_nil(value), do: to_string(value)
-
-  defp text(content) when is_binary(content), do: content
-  defp text(_content), do: ""
-
-  @doc false
-  # Splits at the last whitespace inside each window so words stay whole;
-  # a window without whitespace is cut at the limit.
-  def chunk(text) do
-    text = String.trim(text)
-
-    if String.length(text) <= @max_chunk do
-      [text]
-    else
-      head = String.slice(text, 0, @max_chunk)
-
-      cut =
-        case :binary.matches(head, [" ", "\n", "\t"]) do
-          [] -> byte_size(head)
-          matches -> matches |> List.last() |> elem(0)
-        end
-
-      cut = if cut == 0, do: byte_size(head), else: cut
-      <<first::binary-size(cut), rest::binary>> = text
-      [String.trim(first) | chunk(rest)]
-    end
+  defp log_failure(state, what, label) do
+    Logger.error(
+      "WhatsApp relay could not enqueue #{what} for conversation " <>
+        "#{state.conversation_id} (identity #{state.identity_id}): #{inspect(label)}"
+    )
   end
 end
