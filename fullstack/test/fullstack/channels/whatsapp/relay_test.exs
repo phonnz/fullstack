@@ -3,30 +3,14 @@ defmodule Fullstack.Channels.WhatsApp.RelayTest do
   # persisted messages, so it needs the shared sandbox.
   use Fullstack.DataCase, async: false
 
-  import Fullstack.AccountsFixtures
+  import ExUnit.CaptureLog
 
-  alias Fullstack.Channels.Twilio
-  alias Fullstack.Channels.WhatsApp.Relay
+  alias Fullstack.Channels
+  alias Fullstack.Channels.{OutboundMessage, Twilio}
+  alias Fullstack.Channels.WhatsApp.{OutboundWorker, Relay}
   alias Fullstack.JidoMarketAgents.{Conversation, Conversations}
 
-  @to "whatsapp:+5215512345678"
-
-  # Stands in for a running Conversation GenServer: registered under the
-  # conversation id and answering `:list_messages` like the real one.
-  defmodule FakeConversation do
-    use GenServer
-
-    def start_link({id, messages}), do: GenServer.start_link(__MODULE__, {id, messages})
-
-    @impl true
-    def init({id, messages}) do
-      {:ok, _} = Registry.register(Fullstack.JidoMarketAgents.ConversationRegistry, id, nil)
-      {:ok, messages}
-    end
-
-    @impl true
-    def handle_call(:list_messages, _from, messages), do: {:reply, {:ok, messages}, messages}
-  end
+  @from "whatsapp:+5215512345678"
 
   setup do
     test_pid = self()
@@ -38,140 +22,177 @@ defmodule Fullstack.Channels.WhatsApp.RelayTest do
       conn |> Plug.Conn.put_status(201) |> Req.Test.json(%{"sid" => "SM1"})
     end)
 
-    %{id: Ecto.UUID.generate()}
+    {:ok, identity} = Channels.resolve_identity("whatsapp", @from)
+    {:ok, record} = Conversations.create(identity.user_id)
+    {:ok, identity} = Channels.set_active_conversation(identity, record.id)
+
+    %{identity: identity, id: record.id}
   end
 
-  defp start_relay(id, opts \\ []) do
-    opts =
-      Keyword.merge(
-        [
-          to: @to,
-          login_url_fun: fn conversation_id -> "https://app.test/l/#{conversation_id}" end
-        ],
-        opts
-      )
+  defp start_relay(id, identity, opts \\ []) do
+    {:ok, pid} = Relay.ensure_started(id, Keyword.merge([identity_id: identity.id], opts))
 
-    {:ok, pid} = Relay.ensure_started(id, opts)
-    Req.Test.allow(Twilio, self(), pid)
+    # Wait for the catch-up, and stop the relay before the sandbox owner exits.
+    :sys.get_state(pid)
+
+    on_exit(fn ->
+      DynamicSupervisor.terminate_child(Fullstack.JidoMarketAgents.ConversationSupervisor, pid)
+    end)
+
     pid
   end
 
-  defp broadcast(id, event, payload) do
+  # The broadcast reaches the relay's mailbox before it returns, so a
+  # synchronous call afterwards waits until the relay has handled it.
+  defp broadcast(pid, id, event, payload) do
     Phoenix.PubSub.broadcast(Fullstack.PubSub, Conversation.topic(id), {event, payload})
+    :sys.get_state(pid)
+    :ok
   end
 
-  defp user(text), do: %{role: :user, content: text, metadata: %{}}
+  defp reply(id, content, metadata \\ %{}) do
+    {:ok, message} =
+      Conversations.append_message(id, %{role: "assistant", content: content, metadata: metadata})
 
-  defp assistant(text, metadata \\ %{}),
-    do: %{role: :assistant, content: text, metadata: metadata}
-
-  test "sends each new assistant message once, in order, and skips user messages", %{id: id} do
-    start_relay(id)
-
-    first = [user("I sell coffee"), assistant("Which country?")]
-    broadcast(id, :extraction_complete, %{messages: first})
-    assert_receive {:sent, @to, "Which country?"}
-
-    second = first ++ [user("Mexico"), assistant("What is your budget?"), assistant("And price?")]
-    broadcast(id, :extraction_complete, %{messages: second})
-    assert_receive {:sent, @to, "What is your budget?"}
-    assert_receive {:sent, @to, "And price?"}
-
-    broadcast(id, :message_received, %{messages: second})
-    refute_receive {:sent, _, _}, 100
+    message
   end
 
-  test "does not resend the history of a resumed conversation", %{id: id} do
-    history = [user("hi"), assistant("Old reply")]
-    start_supervised!({FakeConversation, {id, history}})
-    start_relay(id)
-
-    broadcast(id, :message_received, %{messages: history ++ [user("more"), assistant("New")]})
-
-    assert_receive {:sent, @to, "New"}
-    refute_receive {:sent, _, "Old reply"}, 100
+  defp rows(identity_id) do
+    Repo.all(from o in OutboundMessage, where: o.identity_id == ^identity_id, order_by: o.seq)
   end
 
-  test "takes the persisted history as baseline when the conversation is not running" do
-    user = user_fixture()
-    {:ok, record} = Conversations.create(user.id)
-    {:ok, _} = Conversations.append_message(record.id, %{role: "user", content: "hi"})
-    {:ok, _} = Conversations.append_message(record.id, %{role: "assistant", content: "Old"})
-    start_relay(record.id)
+  test "a broadcast records the new replies in the ledger and sends nothing itself",
+       %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+    {:ok, _} = Conversations.append_message(id, %{role: "user", content: "I sell coffee"})
+    first = reply(id, "Which country?")
 
-    rehydrated = [user("hi"), assistant("Old"), user("more"), assistant("New")]
-    broadcast(record.id, :message_received, %{messages: rehydrated})
+    broadcast(pid, id, :extraction_complete, %{messages: []})
 
-    assert_receive {:sent, @to, "New"}
-    refute_receive {:sent, _, "Old"}, 100
+    assert [row] = rows(identity.id)
+    assert {row.source_message_id, row.status} == {first.id, :pending}
+    assert_enqueued(worker: OutboundWorker, args: %{"identity_id" => identity.id})
+    refute_received {:sent, _, _}
   end
 
-  test "splits long text into chunks of at most 1600 characters", %{id: id} do
-    start_relay(id)
-    long = String.duplicate("word ", 700)
+  test "the same messages broadcast again add nothing", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+    reply(id, "One")
 
-    broadcast(id, :extraction_complete, %{messages: [assistant(long)]})
+    broadcast(pid, id, :extraction_complete, %{messages: []})
+    broadcast(pid, id, :message_received, %{messages: []})
 
-    assert_receive {:sent, @to, chunk1}
-    assert_receive {:sent, @to, chunk2}
-    assert_receive {:sent, @to, chunk3}
-    refute_receive {:sent, _, _}, 100
-
-    for chunk <- [chunk1, chunk2, chunk3], do: assert(String.length(chunk) <= 1600)
-    assert Enum.join([chunk1, chunk2, chunk3], " ") == String.trim(long)
+    assert [_one] = rows(identity.id)
+    assert [_one_job] = all_enqueued(worker: OutboundWorker)
   end
 
-  test "sends a stage result as a notice with a login link, not as JSON", %{id: id} do
-    start_relay(id)
-    json = Jason.encode!(%{"summary" => "secret analysis"})
+  test "replies arrive in conversation order across broadcasts", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+    reply(id, "A")
+    broadcast(pid, id, :extraction_complete, %{messages: []})
+    reply(id, "B")
+    reply(id, "C")
+    broadcast(pid, id, :extraction_complete, %{messages: []})
 
-    broadcast(id, :research_complete, %{
-      messages: [
-        assistant(json, %{type: :business_analysis}),
-        assistant("{}", %{"type" => "tech_strategy"})
-      ]
-    })
+    assert :ok =
+             perform_job(OutboundWorker, %{"identity_id" => identity.id, "conversation_id" => id})
 
-    assert_receive {:sent, @to, notice}
-    assert notice =~ "business analysis is ready"
-    assert notice =~ "https://app.test/l/#{id}"
-    refute notice =~ "secret analysis"
-
-    assert_receive {:sent, @to, notice}
-    assert notice =~ "technology strategy is ready"
+    assert_received {:sent, @from, "A"}
+    assert_received {:sent, @from, "B"}
+    assert_received {:sent, @from, "C"}
   end
 
-  test "still sends a notice when no login link can be built", %{id: id} do
-    start_relay(id, login_url_fun: fn _conversation_id -> nil end)
+  test "a reply committed while no relay runs is recorded when the relay starts",
+       %{identity: identity, id: id} do
+    reply(id, "Committed with no relay")
 
-    broadcast(id, :research_complete, %{
-      messages: [assistant("{}", %{type: :market_research})]
-    })
+    pid = start_relay(id, identity)
+    :sys.get_state(pid)
 
-    assert_receive {:sent, @to, notice}
-    assert notice =~ "market research is ready"
-    assert notice =~ "Sign in on the web"
-    refute notice =~ "Open it here"
+    assert [%{status: :pending}] = rows(identity.id)
+    assert_enqueued(worker: OutboundWorker, args: %{"conversation_id" => id})
   end
 
-  test "tells the sender when the conversation is rate limited", %{id: id} do
-    start_relay(id)
+  test "history already in the ledger as skipped is not sent when the relay starts",
+       %{identity: identity, id: id} do
+    old = reply(id, "Old reply")
+    now = NaiveDateTime.utc_now(:second)
 
-    broadcast(id, :rate_limited, %{conversation_id: id})
+    Repo.insert_all(OutboundMessage, [
+      %{
+        id: Ecto.UUID.generate(),
+        identity_id: identity.id,
+        conversation_id: id,
+        source_message_id: old.id,
+        kind: :text,
+        chunk_index: 0,
+        status: :skipped,
+        inserted_at: now,
+        updated_at: now
+      }
+    ])
 
-    assert_receive {:sent, @to, text}
-    assert text =~ "faster than I can process"
+    pid = start_relay(id, identity)
+    reply(id, "New reply")
+    broadcast(pid, id, :message_received, %{messages: []})
+
+    assert [%{status: :skipped}, %{status: :pending} = pending] = rows(identity.id)
+    assert pending.source_message_id != old.id
+    assert [_one_job] = all_enqueued(worker: OutboundWorker)
   end
 
-  test "ensure_started/2 reuses a running relay", %{id: id} do
-    pid = start_relay(id)
-    assert {:ok, ^pid} = Relay.ensure_started(id, to: @to, login_url_fun: fn _ -> "" end)
+  test "a stage result is recorded as a notice row", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+    reply(id, Jason.encode!(%{"summary" => "secret analysis"}), %{"type" => "business_analysis"})
+
+    broadcast(pid, id, :research_complete, %{messages: []})
+
+    assert [%{kind: :stage_notice, notice: "business_analysis"}] = rows(identity.id)
   end
 
-  test "stops after the idle timeout", %{id: id} do
-    pid = start_relay(id, idle_timeout_ms: 50)
+  test "a rate limit broadcast records the rate limited notice", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+
+    broadcast(pid, id, :rate_limited, %{conversation_id: id})
+
+    assert [%{kind: :notice, notice: "rate_limited", status: :pending}] = rows(identity.id)
+    assert_enqueued(worker: OutboundWorker, args: %{"identity_id" => identity.id})
+  end
+
+  test "an enqueue error is logged with ids only and the relay keeps running", %{id: id} do
+    ghost = %{id: Ecto.UUID.generate()}
+    reply(id, "private reply text")
+
+    log =
+      capture_log(fn ->
+        pid = start_relay(id, ghost)
+        broadcast(pid, id, :message_received, %{messages: []})
+        assert Process.alive?(pid)
+      end)
+
+    assert log =~ id
+    assert log =~ ghost.id
+    refute log =~ "private reply text"
+  end
+
+  test "ensure_started/2 reuses a running relay", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+    assert {:ok, ^pid} = Relay.ensure_started(id, identity_id: identity.id)
+  end
+
+  test "stops after the idle timeout", %{identity: identity, id: id} do
+    pid = start_relay(id, identity, idle_timeout_ms: 50)
     ref = Process.monitor(pid)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+  end
+
+  test "the relay is subscribed before ensure_started/2 returns", %{identity: identity, id: id} do
+    pid = start_relay(id, identity)
+
+    subscribers =
+      Fullstack.PubSub |> Registry.lookup(Conversation.topic(id)) |> Enum.map(&elem(&1, 0))
+
+    assert pid in subscribers
   end
 end

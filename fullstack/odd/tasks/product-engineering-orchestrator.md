@@ -77,9 +77,14 @@ Each line gives the ID, its specs, the route and status, and the commit.
 - **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`2578fd9`); evidence in L9.
   - Record the inbound message and enqueue the processing job in one transaction, so processing failures retry.
   - System replies (commands, cap) stay immediate TwiML.
-- **U2 — Durable WhatsApp outbound (row 10).** Specs S8, S10. Delegated to elixir-expert-developer. Pending.
-  - Send jobs with retry and backoff, at most once per message chunk.
-  - No reply is lost when no relay process is running.
+- **U2 — Durable WhatsApp outbound (row 10).** Specs S8, S10, S12. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`713b13b`); design in L11, evidence in L12 and L13.
+  - Every REST send of the channel goes through an Oban job with retry and backoff: assistant replies, stage notices, the rate-limited notice and U1's resend notice. TwiML replies stay immediate.
+  - A ledger records each reply chunk once (unique per recipient, source message and chunk). A chunk recorded as sent is never sent again. A crash between Twilio accepting a chunk and the ledger update can resend it once (documented window; Twilio's Messages API takes no idempotency key).
+  - Chunks go out in conversation order.
+  - No reply is lost when no relay process is running: the relay catches up from the ledger when it starts, and a periodic sweep enqueues committed replies no relay saw.
+  - Job args carry ids only, and the login link is built at send time. Logs carry ids, statuses and Twilio error codes, never message text or phone numbers.
+  - The 1,600-character chunks and the notice texts are unchanged.
+  - Out of U2: the 45 s reply wait. It is the message buffer's `debounce_ms: 45_000` (config.exs:42), which the web UI shares.
 - **U4 — Privacy and telemetry guardrails (rows 31 partial, 38, 39 partial).** Specs S8, S12. Delegated to elixir-expert-developer. Pending.
   - Telemetry metadata and logs carry ids only.
   - `filter_parameters` covers webhook fields.
@@ -130,7 +135,8 @@ Each line gives the ID, its specs, the route and status, and the commit.
 |---|---|---|
 | #16 | `docs/orchestrator-assessment` ← `whatsapp-twilio-channel` | `09d43ce` |
 | #17 | `feat/oban-foundation` ← `docs/orchestrator-assessment` | `ab735da`, `41c3b5a` |
-| U1 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9` and the docs commit after it (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
+| #18 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9`, `90e37c8` (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
+| U2 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b` and the docs commit after it (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
 
 ## Log
 
@@ -985,3 +991,71 @@ When finished commit PR. Then go ahead with all the Upgrades coolaborating with 
   - **Advisory:** the race test is a probabilistic guard (about 7 in 9 detections).
   - **Accepted window:** a crash between `start_or_resume/3` and `forwarded_at` re-enqueues the text once (at-least-once). Closing it needs an idempotency key inside `Fullstack.JidoMarketAgents`.
   - **Risk:** item 1 (nullable `forwarded_at` column, reversible), item 3 (`receive_message/1` lost its `login_url:` option; the webhook controller is the only caller), item 4 (one transaction, the advisory lock, queue concurrency).
+- **L10 (2026-12-08) — user, verbatim:**
+
+~~~text
+go ahead with U2 when U1 is done
+~~~
+
+- **L11 (2026-12-08) — U2 design (parent, from reading the code; the writer may deviate if it records why).**
+  - **Evidence:**
+    - Replies are broadcast only after they commit (the commit gate, conversation.ex:1114).
+    - The broadcast carries in-memory maps without database ids (conversation.ex:318, 1645). So the relay treats a broadcast as a wake-up only, reads the persisted messages through `Conversations.list_messages/1` (which owns the ordering, conversations.ex:605), and keys the ledger on the message id.
+    - One reply is never persisted: the provider-free fallback whose commit failed (conversation.ex:1512). WhatsApp will not get it (accepted).
+  - **What to send:**
+    - Intake creates every WhatsApp conversation (whatsapp.ex:122), so every assistant message in one is a reply for WhatsApp. The web UI mirrors the same conversation, as the relay already does.
+    - The migration gives existing history `skipped` ledger rows, so nothing from before U2 is resent.
+  - **Mechanism:** a ledger row per chunk (and per notice). One flush job per conversation sends the pending rows in order on queue `whatsapp_outbound` with concurrency 1. The relay enqueues on every broadcast and once when it starts. A one-minute cron sweep covers replies no relay saw.
+  - **Bound:** the sweep expires pending rows older than 24 h (WhatsApp's free-form window) instead of retrying them forever.
+  - **Production plan (S3):** ordering across several nodes needs a per-conversation lock.
+  - **Rejected:**
+    - **An outbox inside `Fullstack.JidoMarketAgents`:** the dependency points the wrong way, and conversation.ex has uncommitted work in the main tree.
+    - **An always-on relay per conversation:** it needs a boot task and crash handling for the same guarantee.
+    - **The sweep alone:** at least a minute of extra latency.
+- **L12 (2026-12-08) — U2 writer evidence (elixir-expert-developer; uncommitted, verification pending).**
+  - **Deviations from L11:**
+    - **Flush job:** inserted whenever any row is pending, so a lost job is replaced.
+    - **Notices:** take the same per-conversation lock.
+    - **Old messages:** a message already older than 24 h with no row gets an `expired` row.
+    - **Job bound:** a job sends at most 20 rows, then queues a follow-up. `timeout/1` is 10 min.
+    - **Error labels:** 5xx → `{:error, :twilio_unavailable}`; transport error → `{:error, :twilio_unreachable}`; 429 → snooze 30 s; any other 4xx → the row is `failed` with `twilio_<code>` or `http_<status>`.
+  - **RED, then GREEN:**
+    - `outbound_test`: 13/13 RED, then GREEN.
+    - `outbound_worker_test`: 16/16 RED against a stub worker, then GREEN.
+    - `relay_test`: 11/11 RED (old options), then GREEN.
+    - `inbound_worker_test`: 6/14 RED, then 14/14 GREEN.
+    - `outbound_sweep_worker_test`: 8/8 RED, then GREEN.
+  - **Differential against `2578fd9`:** the chunker is identical on 19 inputs (1600/1601/5000 characters, no whitespace, multi-byte), and every notice text is identical.
+  - **Parent:**
+    - The webhook controller test was outside the writer's surfaces. I applied the writer's patch: drain `whatsapp_outbound` before asserting the reply.
+    - Channel, webhook and Oban tests: 105, 0 failures.
+  - **Full suite (944 tests):** the async phase hits DB pool queue timeouts under machine load (load average ~14 on 16 cores). The baseline `2578fd9` does it too: 0, 0, 1, 1, 11 and 23 failures in 6 runs.
+  - **Size:** 2,073 changed lines (code 988, tests 1,006, docs 79), so `size:exception`. Splitting out the sweep would still leave a core slice well over 400.
+  - **Risk:**
+    - item 1: new table plus a backfill into it only; `down` drops it;
+    - item 3: `Relay.ensure_started/2` options changed (InboundWorker is the only caller), and `Relay.chunk/1` moved to `Outbound.chunk/1`;
+    - item 4: per-conversation advisory lock, queue concurrency 1, job uniqueness, the at-least-once send window;
+    - item 5: Cron plugin and a new queue in the base config.
+- **L13 (2026-12-08) — U2 independent verification (elixir-expert-developer, scratch copy and DB): no blockers.**
+  - **Migration:** the backfill wrote `skipped` rows only for the active WhatsApp conversation's assistant messages. `down` drops the table and a re-migrate is clean. Nothing from history was sent.
+  - **At most once:** 12 concurrent enqueue, sweep and relay catch-up callers produced one row per chunk, in order, and one flush job (6 of 6 runs). Sequential flushes never resend.
+  - **Order:** a 4000-character reply goes out as 3 chunks, then the next reply. That holds across a 5xx retry.
+  - **Errors:**
+    - 5xx: the retry sends only the remaining rows;
+    - 429: snoozes 30 s;
+    - 400 with code 63016: the row is marked `twilio_63016` and the next row is still sent;
+    - transport error: `:twilio_unreachable`;
+    - missing identity: cancelled.
+  - **No reply lost:** the sweep sends a reply committed with no relay. A relay started later sends nothing more, and a discarded job is re-queued.
+  - **Privacy:** a secret text and a phone number never reached logs, job args, ledger rows or Oban's `errors`. The stage-notice link appears only in the sent body.
+  - **Preserved:** the chunker matches the base over 405 inputs, and every text is identical.
+  - **Expiry and sweep:** rows older than 24 h expire. The sweep makes 2 queries whatever the number of senders.
+  - **Suites:** focused run 105/0; full suite 944/0; U1 race test 3 of 3 passed.
+  - **Advisories:**
+    - **A1:** two parallel flushes send twice. That is the documented multi-node case; queue concurrency 1 is the only guard today.
+    - **A2:** replies to messages typed on the web UI now always reach WhatsApp (within 24 h). The base relay did this only while running. This was accepted in L11.
+    - **A3:** a rolling deploy could resend replies sent by old-code relays (production plan, S3).
+    - **A4:** 401, 403 and `not_configured` mark rows failed for good; the base also dropped them.
+    - **A5:** concurrency 1 serializes sends globally.
+    - **A6:** a test-harness ownership error in a parallel relay test.
+    - For the production plan: A1, A3 and A5 need a per-conversation lock; A4 could re-queue on credential errors.

@@ -7,9 +7,9 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
   import Ecto.Query
   import ExUnit.CaptureLog
 
-  alias Fullstack.Channels.{Identity, InboundMessage, Twilio}
+  alias Fullstack.Channels.{Identity, InboundMessage, OutboundMessage, Twilio}
   alias Fullstack.Channels.WhatsApp
-  alias Fullstack.Channels.WhatsApp.InboundWorker
+  alias Fullstack.Channels.WhatsApp.{InboundWorker, OutboundWorker}
 
   alias Fullstack.JidoMarketAgents.{
     ConversationSupervisor,
@@ -83,6 +83,26 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
     {:noreply, job}
   end
 
+  # The relay records the reply in the ledger and enqueues the flush job
+  # asynchronously: wait for the job, then run it like the queue would.
+  defp flush_outbound do
+    job = await_job(OutboundWorker, 40)
+    assert :ok = perform_job(OutboundWorker, job.args)
+  end
+
+  defp await_job(worker, 0), do: flunk("no #{inspect(worker)} job was enqueued")
+
+  defp await_job(worker, tries) do
+    case all_enqueued(worker: worker) do
+      [job | _] ->
+        job
+
+      [] ->
+        Process.sleep(50)
+        await_job(worker, tries - 1)
+    end
+  end
+
   defp inbound(sid), do: Repo.get_by!(InboundMessage, channel: "whatsapp", external_id: sid)
 
   defp user_messages(conversation_id) do
@@ -110,7 +130,9 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
   test "forwards the text once and marks the message forwarded", %{args: args} do
     assert :ok = perform_job(InboundWorker, args)
 
-    assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+    # The reply is queued, not sent by the relay.
+    flush_outbound()
+    assert_received {:sent, @from, "Stage failed. Please try again."}
     assert user_messages(args["conversation_id"]) == [@text]
     assert inbound("SM1").forwarded_at
   end
@@ -127,14 +149,16 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
     {:ok, _} = buffers_up()
     assert :ok = perform_job(InboundWorker, args)
 
-    assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+    flush_outbound()
+    assert_received {:sent, @from, "Stage failed. Please try again."}
     refute_receive {:sent, _, _}, 300
     assert user_messages(args["conversation_id"]) == [@text]
   end
 
   test "a retried job after a successful forward does not forward again", %{args: args} do
     assert :ok = perform_job(InboundWorker, args)
-    assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+    flush_outbound()
+    assert_received {:sent, @from, "Stage failed. Please try again."}
 
     assert :ok = perform_job(InboundWorker, args)
 
@@ -192,7 +216,22 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
           assert {:error, :exit} = perform_job(InboundWorker, args, attempt: 5, max_attempts: 5)
         end)
 
-      assert_receive {:sent, @from, @failure_text}, 2_000
+      # The notice is queued through the ledger, not sent by the job.
+      refute_received {:sent, _, _}
+
+      assert [%{kind: :notice, notice: "resend", status: :pending}] =
+               Repo.all(from o in OutboundMessage, where: o.notice == "resend")
+
+      assert_enqueued(
+        worker: OutboundWorker,
+        args: %{
+          "identity_id" => args["identity_id"],
+          "conversation_id" => args["conversation_id"]
+        }
+      )
+
+      assert :ok = perform_job(OutboundWorker, hd(all_enqueued(worker: OutboundWorker)).args)
+      assert_received {:sent, @from, @failure_text}
       assert log =~ "SM1"
       refute log =~ @text
     end
@@ -202,15 +241,6 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorkerTest do
 
       assert {:error, :exit} = perform_job(InboundWorker, args, attempt: 1, max_attempts: 5)
       refute_receive {:sent, _, _}, 200
-    end
-
-    test "a failing notification does not change the job result", %{args: args} do
-      buffers_down()
-      Req.Test.stub(Twilio, fn conn -> Req.Test.transport_error(conn, :econnrefused) end)
-
-      capture_log(fn ->
-        assert {:error, :exit} = perform_job(InboundWorker, args, attempt: 5, max_attempts: 5)
-      end)
     end
   end
 
