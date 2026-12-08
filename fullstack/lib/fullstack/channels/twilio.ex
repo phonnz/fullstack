@@ -13,10 +13,13 @@ defmodule Fullstack.Channels.Twilio do
     * `:webhook_base_url` — the public base URL Twilio calls, when it differs
       from the endpoint URL (proxy or tunnel); signatures are computed over it.
     * `:base_url` — defaults to `"https://api.twilio.com"`.
+    * `:media_hosts` — the hosts media may be downloaded from with the API
+      credentials; defaults to `["api.twilio.com"]`.
     * `:req_options` — extra `Req` options (tests plug `Req.Test` here).
   """
 
   @default_base_url "https://api.twilio.com"
+  @default_media_hosts ["api.twilio.com"]
 
   @doc """
   Checks an `X-Twilio-Signature` header.
@@ -81,6 +84,105 @@ defmodule Fullstack.Channels.Twilio do
       |> handle_response()
     end
   end
+
+  @doc """
+  Downloads inbound media (a voice note, for example) with the API
+  credentials and returns its bytes.
+
+  The URL comes from a webhook parameter, so the credentials are only sent
+  to an `https` URL on one of the `:media_hosts` (a look-alike host, a plain
+  `http` URL or one with user info gets `:media_url_rejected` and no request).
+  Twilio redirects the media to its storage; `Req` drops the credentials when
+  a redirect leaves the original host. The body is read in chunks and the
+  download stops with `:too_large` once it passes `max_bytes`.
+
+  Errors: `:media_url_rejected`, `:not_configured`, `:too_large`,
+  `:rate_limited` (429), `:unavailable` (5xx, timeouts, transport errors) and
+  `{:rejected, status}` (any other status). Reasons never carry the URL.
+  """
+  @spec download_media(String.t() | nil, pos_integer()) ::
+          {:ok, binary()}
+          | {:error,
+             :media_url_rejected
+             | :not_configured
+             | :too_large
+             | :rate_limited
+             | :unavailable
+             | {:rejected, integer()}}
+  def download_media(url, max_bytes) do
+    config = config()
+
+    with :ok <- check_media_url(url, config),
+         {:ok, sid} <- fetch(config, :account_sid),
+         {:ok, token} <- fetch(config, :auth_token) do
+      [
+        method: :get,
+        url: url,
+        auth: {:basic, "#{sid}:#{token}"},
+        retry: false,
+        into: &collect_chunk(&1, &2, max_bytes)
+      ]
+      |> Keyword.merge(Keyword.get(config, :req_options, []))
+      |> Req.request()
+      |> handle_media_response()
+    end
+  end
+
+  defp check_media_url(url, config) when is_binary(url) do
+    hosts = Keyword.get(config, :media_hosts, @default_media_hosts)
+
+    case URI.parse(url) do
+      %URI{scheme: "https", host: host, userinfo: nil} when is_binary(host) ->
+        if host in hosts, do: :ok, else: {:error, :media_url_rejected}
+
+      _ ->
+        {:error, :media_url_rejected}
+    end
+  end
+
+  defp check_media_url(_url, _config), do: {:error, :media_url_rejected}
+
+  defp collect_chunk({:data, chunk}, {request, response}, max_bytes) do
+    size = Req.Response.get_private(response, :media_size, 0) + byte_size(chunk)
+
+    if size > max_bytes do
+      {:halt, {request, Req.Response.put_private(response, :media_too_large, true)}}
+    else
+      parts = Req.Response.get_private(response, :media_parts, [])
+
+      response =
+        response
+        |> Req.Response.put_private(:media_size, size)
+        |> Req.Response.put_private(:media_parts, [chunk | parts])
+
+      {:cont, {request, response}}
+    end
+  end
+
+  defp handle_media_response({:ok, %Req.Response{} = response}) do
+    cond do
+      Req.Response.get_private(response, :media_too_large, false) ->
+        {:error, :too_large}
+
+      response.status in 200..299 ->
+        {:ok,
+         response
+         |> Req.Response.get_private(:media_parts, [])
+         |> Enum.reverse()
+         |> IO.iodata_to_binary()}
+
+      response.status == 429 ->
+        {:error, :rate_limited}
+
+      response.status >= 500 ->
+        {:error, :unavailable}
+
+      true ->
+        {:error, {:rejected, response.status}}
+    end
+  end
+
+  defp handle_media_response({:error, _exception}), do: {:error, :unavailable}
 
   defp handle_response({:ok, %Req.Response{status: status, body: %{"sid" => sid}}})
        when status in 200..299,

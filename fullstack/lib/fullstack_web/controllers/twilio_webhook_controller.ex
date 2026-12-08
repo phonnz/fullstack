@@ -4,9 +4,10 @@ defmodule FullstackWeb.TwilioWebhookController do
 
   Every request must carry a valid `X-Twilio-Signature`; anything else gets
   403 before any side effect. A valid request is answered right away with
-  TwiML: empty when the agents will reply later through the relay, or with a
-  short system message (command acknowledgement, cap, unsupported media, or
-  the failure text when the message could not be recorded). The synchronous
+  TwiML: empty when the agents will reply later through the relay (also for a
+  voice note, which a job transcribes first), or with a short system message
+  (command acknowledgement, cap, media that is not a voice note, or the
+  failure text when the message could not be recorded). The synchronous
   phase is one transaction (see `Fullstack.Channels.WhatsApp`): an exception
   in it rolls everything back and answers 500, so Twilio retries the same
   `MessageSid` as a new message.
@@ -27,11 +28,28 @@ defmodule FullstackWeb.TwilioWebhookController do
         send_resp(conn, 400, "")
 
       true ->
-        %{from: params["From"], body: params["Body"], message_sid: params["MessageSid"]}
+        %{
+          from: params["From"],
+          body: params["Body"],
+          message_sid: params["MessageSid"],
+          media: media(params)
+        }
         |> WhatsApp.receive_message()
         |> twiml(conn)
     end
   end
+
+  # Twilio sends the first attachment as MediaUrl0 and MediaContentType0, and
+  # NumMedia says how many there are. Voice notes carry one.
+  defp media(%{"NumMedia" => count, "MediaUrl0" => url, "MediaContentType0" => type})
+       when is_binary(url) and is_binary(type) do
+    case Integer.parse(count) do
+      {number, ""} when number >= 1 -> %{url: url, content_type: type}
+      _ -> nil
+    end
+  end
+
+  defp media(_params), do: nil
 
   defp signed_by_twilio?(conn, params) do
     signature = conn |> get_req_header("x-twilio-signature") |> List.first()
