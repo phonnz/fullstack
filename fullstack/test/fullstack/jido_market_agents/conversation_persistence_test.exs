@@ -182,7 +182,11 @@ defmodule Fullstack.JidoMarketAgents.ConversationPersistenceTest do
 
       message = "trigger extraction error #{System.unique_integer([:positive])}"
       owner = self()
-      Agent.update(responses, &Map.put(&1, message, {owner, "not JSON"}))
+
+      Agent.update(
+        responses,
+        &Map.put(&1, Fullstack.JidoMarketAgents.UntrustedText.wrap(message), {owner, "not JSON"})
+      )
 
       assert {:ok, :accepted, ^id} = Conversation.send_message(id, message)
 

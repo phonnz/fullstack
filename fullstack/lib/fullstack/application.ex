@@ -44,6 +44,10 @@ defmodule Fullstack.Application do
       Fullstack.JidoMarketAgents.Telemetry.Reporter.attach()
     end
 
+    # Job lifecycle logging that never includes job args or error text.
+    # Oban's own default logger must stay detached: it prints both.
+    Fullstack.ObanLogger.attach()
+
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Fullstack.Supervisor]

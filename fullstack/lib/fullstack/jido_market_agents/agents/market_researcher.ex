@@ -15,6 +15,7 @@ defmodule Fullstack.JidoMarketAgents.Agents.MarketResearcher do
 
   alias Fullstack.JidoMarketAgents.Agents.MarketResearchOutput
   alias Fullstack.JidoMarketAgents.LLM
+  alias Fullstack.JidoMarketAgents.UntrustedText
 
   def research(agent) do
     prompt = prompt(agent)
@@ -22,7 +23,9 @@ defmodule Fullstack.JidoMarketAgents.Agents.MarketResearcher do
     messages = [
       %{
         "role" => "system",
-        "content" => "You are a market research analyst. Provide concise, factual analysis."
+        "content" =>
+          "You are a market research analyst. Provide concise, factual analysis. " <>
+            UntrustedText.instruction()
       },
       %{"role" => "user", "content" => prompt}
     ]
@@ -46,7 +49,7 @@ defmodule Fullstack.JidoMarketAgents.Agents.MarketResearcher do
       if state[:city] in [nil, ""], do: state.country, else: "#{state.city}, #{state.country}"
 
     """
-    Investigate the market for #{state.final_product_proposal} in #{location}, sector #{state.business_market}.
+    Investigate the market for #{UntrustedText.wrap(state.final_product_proposal)} in #{UntrustedText.wrap(location)}, sector #{UntrustedText.wrap(state.business_market)}.
     Return ONLY JSON matching the supplied MarketResearchOutput schema.
     Include competitor claims in market_evidence, opportunity hypotheses in market_gaps,
     and demand_signals. Label every claim unverified and include confidence (low/medium/high).
