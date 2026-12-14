@@ -72,8 +72,8 @@ Each line gives the ID, its specs, the route and status, and the commit.
 
 **Delivered or in progress**
 
-- **T0 — Assessment + this document.** Specs S4, S5. Inline (parent). Done; commit pending.
-- **T1 — Oban foundation.** Specs S5, S10. Delegated to elixir-expert-developer (writer, S6). In progress.
+- **T0 — Assessment + this document.** Specs S4, S5. Inline (parent). Done (`09d43ce`).
+- **T1 — Oban foundation.** Specs S5, S10. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`ab735da`); evidence in L8.
 - **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated to elixir-expert-developer. Pending.
   - Record the inbound message and enqueue the processing job in one transaction, so processing failures retry.
   - System replies (commands, cap) stay immediate TwiML.
@@ -931,3 +931,16 @@ When finished commit PR. Then go ahead with all the Upgrades coolaborating with 
   - **Delivery:** stacked PRs on PR #15, since every unit needs its code.
   - **`.env.example`:** the deny rules `Read(.env.*)`/`Edit(.env.*)` block the tools, so the parent writes the content to a scratch file and the user copies it.
   - **Commits:** they follow the user rule of no AI attribution.
+- **L8 (2026-12-07) — T1 evidence (`ab735da`).**
+  - **Baseline at `09d43ce`:** 877 tests, 1 failure: the `conversation_pipeline_test.exs` "five adopted events" test. It is flaky: it failed in 2 of 3 runs before any change.
+  - **RED:** the new test file failed to compile (`Oban.Worker is not loaded`).
+  - **GREEN:** 6 tests, 0 failures. Full suite, writer: 883 tests with only that flake failing. Full suite, verifier: 883 tests, 0 failures.
+  - **Verifier, read-only, on a scratch database:**
+    - All 18 migrations apply from zero, installing Oban schema 14.
+    - Rolling back the Oban migration removes `oban_jobs`, `oban_peers` and `oban_job_state`, and re-applying restores them.
+    - A real queue outside manual mode drives jobs to `completed`, `retryable` (on `{:error, _}`) and `cancelled` (on `{:cancel, _}`).
+    - Boot fails with `ArgumentError` when the Oban config is missing.
+    - Verdict: S3, S5 and S10 pass, no blockers.
+  - **Advisories adopted:** the migration is pinned to `Oban.Migration.up(version: 14)`, and `use Oban.Testing` moved above the ConnCase import comment. Rechecked: formatting, rollback and re-migrate, and 17 tests pass.
+  - **Advisory for the production plan:** the Oban migration must run before Oban boots in a deployed environment. Fly's release command already runs migrations.
+  - **Risk:** item 1 (new reversible migration), item 5 (new dependency; Oban starts in every environment).
