@@ -7,7 +7,7 @@ defmodule Fullstack.Channels.WhatsApp do
   `/start`, `/nuevo` and `/new` commands, make sure the sender has an active
   conversation, and insert a `Fullstack.Channels.WhatsApp.InboundWorker` job
   that forwards the text. The worker starts the conversation's `Relay` (which
-  sends the replies back) and enqueues the text through
+  queues the replies for `Fullstack.Channels.WhatsApp.OutboundWorker`) and enqueues the text through
   `Conversations.start_or_resume/3`, the same entry point the web UI uses.
 
   Because the dedupe row, the identity, the conversation and the job commit
@@ -142,10 +142,10 @@ defmodule Fullstack.Channels.WhatsApp do
   def error_label(_reason), do: :error
 
   @doc """
-  The function the relay uses to build a stage-result link. It loads the
+  The function the outbound worker uses to build a stage-result link. It loads the
   user when the link is built, so the token is bound to the user's current
-  email. A deleted user gets no link (the relay then sends the notice without
-  one) instead of crashing the relay. The URL builder comes from
+  email. A deleted user gets no link (the notice is then sent without one)
+  instead of failing the send. The URL builder comes from
   `config :fullstack, Fullstack.Channels.WhatsApp, login_url: {module, function}`
   and raises `ArgumentError` when it is missing.
   """

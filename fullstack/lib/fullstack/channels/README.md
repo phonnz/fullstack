@@ -36,11 +36,32 @@ Business Discovery web UI (`/business-discovery/evaluate`).
    enqueueing the text twice. When the last attempt fails, the sender gets
    the "please send your message again" text. Neither job args nor message
    text are logged.
-5. `Fullstack.Channels.WhatsApp.Relay` listens on the conversation topic and
-   sends each new assistant message through the Twilio Messages API, in
-   chunks of at most 1600 characters. For a stage result (market research,
-   business analysis, systems or technology strategy) it sends a one-time
-   login link instead of the JSON.
+5. Replies go out through a durable queue, never directly from a process:
+   - `Fullstack.Channels.WhatsApp.Relay` listens on the conversation topic.
+     A broadcast is only a wake-up: the relay calls
+     `Outbound.enqueue_pending/2`, which reads the persisted messages and
+     records one `channel_outbound_messages` row (the ledger) for every
+     assistant message chunk that has none. A stage result (market research,
+     business analysis, systems or technology strategy) becomes one notice
+     row instead of its JSON. The rate-limited notice and the "please send
+     your message again" notice are ledger rows too.
+   - The ledger has one row per recipient, message and chunk (unique index),
+     so recording the same reply twice adds nothing. Rows hold ids, a kind,
+     a status and a short error label; never message text, phone numbers or
+     login links.
+   - `OutboundWorker` (queue `whatsapp_outbound`, concurrency 1) sends the
+     pending rows in order through the Twilio Messages API, in chunks of at
+     most 1600 characters, and marks each `sent` with the Twilio sid. The
+     text is built when the row is sent; a stage notice gets its one-time
+     login link then. A 5xx or network error retries with backoff and a
+     retry sends only the rows not yet sent; a 429 snoozes the job; any
+     other 4xx marks that row `failed` (label: HTTP status or Twilio error
+     code) and the next row goes out.
+   - Replies are not lost when no relay runs: a new relay catches up from the
+     ledger when it starts, and `OutboundSweepWorker` (cron, every minute)
+     records replies no relay saw and re-queues pending rows whose job was
+     discarded. Rows still pending after 24 hours (WhatsApp's free-form
+     window) become `expired` and are not sent.
 6. The link (`/whatsapp/login/:token`, valid 15 minutes, single use) shows a
    "Continue" button. The POST logs the user in and opens the conversation.
 
@@ -77,8 +98,17 @@ config :fullstack, Fullstack.Channels, max_new_per_hour: 50
 ## Known limits
 
 - Single node: relays are registered in the local conversation registry.
-- A reply is sent only while the conversation's relay runs (30 minutes after
-  the last activity). Missed replies remain visible in the web view.
+- Replies are at-least-once: a crash between Twilio accepting a chunk and the
+  ledger update sends that chunk again once (Twilio's Messages API takes no
+  idempotency key). A chunk marked `sent` is never sent again.
+- Order is kept per node (queue concurrency 1); several nodes would need a
+  per-conversation lock around the flush.
+- The 45 second wait before a reply is the message buffer's `debounce_ms`,
+  shared with the web UI.
+- A reply that is never persisted (the provider-free fallback whose commit
+  failed) is not sent to WhatsApp.
+- History from before the ledger existed is marked `skipped` by the
+  migration and never sent.
 - Only text messages are read; media gets a "text only" reply.
 - The forward is at-least-once: if the node dies between handing the text to
   the conversation and setting `forwarded_at`, the retry enqueues it again

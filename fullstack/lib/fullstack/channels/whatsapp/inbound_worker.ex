@@ -41,10 +41,11 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorker do
   ## Final failure
 
   The attempt that returns an error or raises with `attempt == max_attempts`
-  logs the failure (ids, no content) and tries once to tell the sender to
-  resend, through `Fullstack.Channels.Twilio.send_whatsapp/2`. A job killed
-  by `timeout/1` on its last attempt, or whose node dies, is discarded
-  without that notice.
+  logs the failure (ids, no content) and records the `:resend` notice in the
+  outbound ledger (`Outbound.enqueue_notice/3`), so the sender is told to
+  resend through the same durable queue as every other WhatsApp message. A
+  job killed by `timeout/1` on its last attempt, or whose node dies, is
+  discarded without that notice.
   """
   use Oban.Worker, queue: :whatsapp_inbound, max_attempts: 5
 
@@ -52,9 +53,8 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorker do
 
   alias Fullstack.Channels
   alias Fullstack.Channels.Identity
-  alias Fullstack.Channels.Twilio
   alias Fullstack.Channels.WhatsApp
-  alias Fullstack.Channels.WhatsApp.Relay
+  alias Fullstack.Channels.WhatsApp.{Outbound, Relay}
   alias Fullstack.JidoMarketAgents.Conversations
 
   @channel "whatsapp"
@@ -165,10 +165,7 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorker do
   # reply can be broadcast before it listens.
   defp enqueue_text(identity, %{"conversation_id" => conversation_id, "text" => text}) do
     with {:ok, _relay} <-
-           Relay.ensure_started(conversation_id,
-             to: identity.external_id,
-             login_url_fun: WhatsApp.login_url_fun(identity.user_id)
-           ),
+           Relay.ensure_started(conversation_id, identity_id: identity.id),
          {:ok, _record} <- Conversations.start_or_resume(identity.user_id, text, conversation_id) do
       :ok
     else
@@ -182,15 +179,23 @@ defmodule Fullstack.Channels.WhatsApp.InboundWorker do
         "after all attempts; asking the sender to resend"
     )
 
-    with %{"identity_id" => identity_id} <- args,
-         %Identity{external_id: to} <- Channels.get_identity_by_id(identity_id),
-         {:error, reason} <- Twilio.send_whatsapp(to, WhatsApp.failure_text()) do
+    with %{"identity_id" => identity_id, "conversation_id" => conversation_id} <- args,
+         {:error, reason} <- Outbound.enqueue_notice(identity_id, conversation_id, :resend) do
       Logger.error(
-        "WhatsApp resend notice for #{sid_of(args)} failed: #{inspect(WhatsApp.error_label(reason))}"
+        "WhatsApp resend notice for #{sid_of(args)} could not be queued: " <>
+          inspect(WhatsApp.error_label(reason))
       )
     end
 
     :ok
+  rescue
+    exception ->
+      Logger.error(
+        "WhatsApp resend notice for #{sid_of(args)} could not be queued: " <>
+          inspect(exception.__struct__)
+      )
+
+      :ok
   end
 
   defp sid_of(%{"message_sid" => sid}), do: sid

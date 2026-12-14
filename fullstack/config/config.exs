@@ -17,10 +17,11 @@ config :fullstack,
 # rescues jobs orphaned by a crashed node after 30 minutes.
 config :fullstack, Oban,
   repo: Fullstack.Repo,
-  queues: [default: 5, whatsapp_inbound: 5],
+  queues: [default: 5, whatsapp_inbound: 5, whatsapp_outbound: 1],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 24 * 60 * 60},
-    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)}
+    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
+    {Oban.Plugins.Cron, crontab: [{"* * * * *", Fullstack.Channels.WhatsApp.OutboundSweepWorker}]}
   ]
 
 # The web layer builds the one-time WhatsApp login links; the channel domain

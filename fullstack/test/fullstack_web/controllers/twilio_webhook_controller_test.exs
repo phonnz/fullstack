@@ -156,7 +156,8 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
                Registry.lookup(@registry, {:whatsapp_relay, identity.active_conversation_id})
 
       # The agent's answer (here the pipeline's error message) reaches WhatsApp.
-      assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+      flush_outbound()
+      assert_received {:sent, @from, "Stage failed. Please try again."}
     end
 
     test "a later message continues the active conversation", %{conn: conn} do
@@ -189,7 +190,8 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
 
       assert [_one_job] = all_enqueued(worker: InboundWorker)
       assert %{success: 1} = Oban.drain_queue(queue: :whatsapp_inbound)
-      assert_receive {:sent, @from, "Stage failed. Please try again."}, 2_000
+      flush_outbound()
+      assert_received {:sent, @from, "Stage failed. Please try again."}
 
       assert user_messages(identity().active_conversation_id) == ["I sell coffee"]
     end
@@ -318,6 +320,17 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
 
       assert response(retry, 200) =~ "<Response></Response>"
       assert [_job] = all_enqueued(worker: InboundWorker)
+    end
+  end
+
+  # The relay queues the reply in the ledger asynchronously; wait for its
+  # flush job, then run the outbound queue like Oban would.
+  defp flush_outbound(tries \\ 40) do
+    if all_enqueued(worker: Fullstack.Channels.WhatsApp.OutboundWorker) == [] and tries > 0 do
+      Process.sleep(50)
+      flush_outbound(tries - 1)
+    else
+      assert %{success: 1} = Oban.drain_queue(queue: :whatsapp_outbound)
     end
   end
 
