@@ -4,8 +4,9 @@ defmodule Fullstack.Channels do
   the same JidoMarketAgents conversations as the web UI.
 
   This context owns who an external sender is (`Identity`), which
-  conversation the sender is currently using, and which provider message ids
-  were already processed. It never writes conversation messages: those go
+  conversation the sender is currently using, which provider message ids
+  were already processed and which of them were already forwarded to their
+  conversation. It never writes conversation messages: those go
   through `Fullstack.JidoMarketAgents.Conversations.start_or_resume/3`.
   """
   import Ecto.Query
@@ -42,6 +43,34 @@ defmodule Fullstack.Channels do
   end
 
   @doc """
+  Whether the text of the inbound message was already handed to its
+  conversation. `{:error, :not_found}` when the message was never recorded.
+  """
+  @spec inbound_forwarded?(String.t(), String.t()) :: {:ok, boolean()} | {:error, :not_found}
+  def inbound_forwarded?(channel, external_id) do
+    case Repo.get_by(InboundMessage, channel: channel, external_id: external_id) do
+      %InboundMessage{forwarded_at: forwarded_at} -> {:ok, forwarded_at != nil}
+      nil -> {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Marks the inbound message as forwarded. Idempotent: the first timestamp is
+  kept.
+  """
+  @spec mark_inbound_forwarded(String.t(), String.t()) :: :ok | {:error, :not_found}
+  def mark_inbound_forwarded(channel, external_id) do
+    query =
+      from m in InboundMessage,
+        where: m.channel == ^channel and m.external_id == ^external_id and is_nil(m.forwarded_at)
+
+    case Repo.update_all(query, set: [forwarded_at: DateTime.utc_now(:second)]) do
+      {1, _} -> :ok
+      {0, _} -> with {:ok, _forwarded?} <- inbound_forwarded?(channel, external_id), do: :ok
+    end
+  end
+
+  @doc """
   Returns the identity of `external_id` on `channel`, creating it and its
   user when the sender is unknown.
 
@@ -58,10 +87,39 @@ defmodule Fullstack.Channels do
   @spec resolve_identity(String.t(), String.t(), keyword()) ::
           {:ok, Identity.t()} | {:error, :new_user_cap_reached | Ecto.Changeset.t()}
   def resolve_identity(channel, external_id, opts \\ []) do
-    case get_identity(channel, external_id) do
-      %Identity{} = identity -> {:ok, identity}
-      nil -> create_identity(channel, external_id, max_new_per_hour(opts))
+    with_sender_lock(channel, external_id, fn ->
+      case get_identity(channel, external_id) do
+        %Identity{} = identity -> {:ok, identity}
+        nil -> create_identity(channel, external_id, max_new_per_hour(opts))
+      end
+    end)
+  end
+
+  # Two first messages of the same new sender are serialized on a
+  # transaction-scoped advisory lock, so the second one waits for the first
+  # to commit and then reads its identity. Recovering from the unique
+  # violation instead is impossible inside the caller's transaction, because
+  # Postgres aborts it. The lock is released when the (outer) transaction
+  # ends.
+  defp with_sender_lock(channel, external_id, fun) do
+    if Repo.in_transaction?() do
+      lock_sender(channel, external_id)
+      fun.()
+    else
+      {:ok, result} =
+        Repo.transaction(fn ->
+          lock_sender(channel, external_id)
+          fun.()
+        end)
+
+      result
     end
+  end
+
+  defp lock_sender(channel, external_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "channel_identity:#{channel}:#{external_id}"
+    ])
   end
 
   defp get_identity(channel, external_id) do
@@ -97,18 +155,6 @@ defmodule Fullstack.Channels do
         {:error, changeset} -> Repo.rollback(changeset)
       end
     end)
-    |> recover_concurrent_insert(channel, external_id)
-  end
-
-  # Two first messages from the same new sender can race; the loser hits the
-  # unique email or identity index and simply reads the winner's identity.
-  defp recover_concurrent_insert({:ok, identity}, _channel, _external_id), do: {:ok, identity}
-
-  defp recover_concurrent_insert({:error, changeset}, channel, external_id) do
-    case get_identity(channel, external_id) do
-      %Identity{} = identity -> {:ok, identity}
-      nil -> {:error, changeset}
-    end
   end
 
   defp channel_user_attrs(channel, external_id) do
@@ -128,6 +174,10 @@ defmodule Fullstack.Channels do
       |> Keyword.get(:max_new_per_hour, @default_max_new_per_hour)
     end)
   end
+
+  @doc "Returns the identity with `id`, or `nil`."
+  @spec get_identity_by_id(Ecto.UUID.t()) :: Identity.t() | nil
+  def get_identity_by_id(id), do: Repo.get(Identity, id)
 
   @doc """
   Points `identity` at the conversation it is currently using, or clears the

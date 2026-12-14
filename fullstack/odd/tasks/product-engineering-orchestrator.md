@@ -16,7 +16,7 @@ Branch: a chain starting from `whatsapp-twilio-channel` (`a2a2424`, PR #15). The
 - **S5 — D1 (Oban).** "Go ahead with D1 but before write an overview of the tasks." The master prompt adds: "Use Oban for durable asynchronous workflows, retries and job scheduling if compatible with the current architecture." and "Persist workflow states and intermediate results. Jobs must be resumable and idempotent."
   - Acceptance (derived from the architecture opinion, L5):
     - Oban `~> 2.24` with the standard migration.
-    - `config :fullstack, Oban` with `repo: Fullstack.Repo` and a single `default` queue.
+    - `config :fullstack, Oban` with `repo: Fullstack.Repo` and a `default` queue. Later units add their own queues (U1: `whatsapp_inbound`).
     - `Oban.Plugins.Pruner`: keep jobs for 7 days.
     - `Oban.Plugins.Lifeline`: rescue stuck jobs after 30 minutes.
     - Supervised right after Repo and PubSub, in every environment.
@@ -74,12 +74,17 @@ Each line gives the ID, its specs, the route and status, and the commit.
 
 - **T0 — Assessment + this document.** Specs S4, S5. Inline (parent). Done (`09d43ce`).
 - **T1 — Oban foundation.** Specs S5, S10. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`ab735da`); evidence in L8.
-- **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated to elixir-expert-developer. Pending.
+- **U1 — Durable WhatsApp intake (row 3).** Specs S8, S10, S11-6. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`2578fd9`); evidence in L9.
   - Record the inbound message and enqueue the processing job in one transaction, so processing failures retry.
   - System replies (commands, cap) stay immediate TwiML.
-- **U2 — Durable WhatsApp outbound (row 10).** Specs S8, S10. Delegated to elixir-expert-developer. Pending.
-  - Send jobs with retry and backoff, at most once per message chunk.
-  - No reply is lost when no relay process is running.
+- **U2 — Durable WhatsApp outbound (row 10).** Specs S8, S10, S12. Delegated: elixir-expert-developer wrote it, and a separate elixir-expert-developer verified it (S6). Done (`713b13b`); design in L11, evidence in L12 and L13.
+  - Every REST send of the channel goes through an Oban job with retry and backoff: assistant replies, stage notices, the rate-limited notice and U1's resend notice. TwiML replies stay immediate.
+  - A ledger records each reply chunk once (unique per recipient, source message and chunk). A chunk recorded as sent is never sent again. A crash between Twilio accepting a chunk and the ledger update can resend it once (documented window; Twilio's Messages API takes no idempotency key).
+  - Chunks go out in conversation order.
+  - No reply is lost when no relay process is running: the relay catches up from the ledger when it starts, and a periodic sweep enqueues committed replies no relay saw.
+  - Job args carry ids only, and the login link is built at send time. Logs carry ids, statuses and Twilio error codes, never message text or phone numbers.
+  - The 1,600-character chunks and the notice texts are unchanged.
+  - Out of U2: the 45 s reply wait. It is the message buffer's `debounce_ms: 45_000` (config.exs:42), which the web UI shares.
 - **U4 — Privacy and telemetry guardrails (rows 31 partial, 38, 39 partial).** Specs S8, S12. Delegated to elixir-expert-developer. Pending.
   - Telemetry metadata and logs carry ids only.
   - `filter_parameters` covers webhook fields.
@@ -123,6 +128,15 @@ Each line gives the ID, its specs, the route and status, and the commit.
 | N10 | Local end-to-end checklist | — |
 
 **Forecast:** authored lines per unit: T1 ~150, U1 ~250, U2 ~300, U4 ~200, U3 ~500. Each unit is its own PR, stacked on the previous one.
+
+**Pull requests (stacked, each on the previous branch)**
+
+| PR | Branch ← base | Commits |
+|---|---|---|
+| #16 | `docs/orchestrator-assessment` ← `whatsapp-twilio-channel` | `09d43ce` |
+| #17 | `feat/oban-foundation` ← `docs/orchestrator-assessment` | `ab735da`, `41c3b5a` |
+| #18 | `feat/whatsapp-durable-intake` ← `feat/oban-foundation` | `2578fd9`, `90e37c8` (1,042 changed lines: code 458, tests 499, docs 85; `size:exception`) |
+| U2 | `feat/whatsapp-durable-outbound` ← `feat/whatsapp-durable-intake` | `713b13b` and the docs commit after it (2,120 changed lines: code 988, tests 1,006, docs 126; `size:exception`) |
 
 ## Log
 
@@ -944,3 +958,104 @@ When finished commit PR. Then go ahead with all the Upgrades coolaborating with 
   - **Advisories adopted:** the migration is pinned to `Oban.Migration.up(version: 14)`, and `use Oban.Testing` moved above the ConnCase import comment. Rechecked: formatting, rollback and re-migrate, and 17 tests pass.
   - **Advisory for the production plan:** the Oban migration must run before Oban boots in a deployed environment. Fly's release command already runs migrations.
   - **Risk:** item 1 (new reversible migration), item 5 (new dependency; Oban starts in every environment).
+- **L9 (2026-12-08) — U1 evidence (`2578fd9`).**
+  - **RED, written first:** the webhook tests failed 5 of 14:
+    - no job was enqueued;
+    - a crash left the inbound row;
+    - an error tuple left the inbound row;
+    - the bare-command and duplicate cases had no job.
+    The worker tests failed 12 of 12 at compile time; the retry, cancel and final-failure cases have no per-test behavioral RED.
+  - **GREEN, writer:** 56 channel and webhook tests passed, with these behaviors:
+    - a retry after `{:error, :exit}` forwards exactly once;
+    - a second run after success sends nothing;
+    - the final failure sends the resend text with no message text in the log.
+  - **Parent corrections:**
+    - the T1 queue test now asserts `queues[:default] == 5`;
+    - the login URL builder is a config MFA (`config :fullstack, Fullstack.Channels.WhatsApp, login_url: {FullstackWeb.WhatsAppLoginController, :login_url}`), removing the lib→web dependency.
+  - **Verifier, first round:** three blockers.
+    - **M3:** moving the job insert after the commit broke no test.
+    - **M6:** the raise log printed frame arguments, which held the message text.
+    - **Race:** two first messages of one new sender produced a 500.
+  - **Correction batch:**
+    - a NUL-byte body makes `Oban.insert` raise and pins the full rollback;
+    - raise-path frames keep arity only;
+    - `resolve_identity/3` takes `pg_advisory_xact_lock` per sender, replacing the unique-violation recovery that could not work once Postgres aborts the outer transaction;
+    - new test `whatsapp_race_test.exs`: 15 senders, each sending two concurrent first messages.
+  - **Recheck (verifier):** all three FIXED.
+    - Re-applying M3 fails 1 of 4 tests.
+    - Re-applying M6 fails 1 of 15.
+    - Removing the lock fails the race test in 7 of 9 runs; it passed 3 of 3 with the lock.
+    - Tracked tables are at 0 rows after every run.
+  - **Parent re-run:** 67 channel, webhook and Oban tests, 0 failures. Compile warnings: 4, all in files U1 does not touch (`llms/client.ex`, two storybook files, `async_result`).
+  - **Full suite (writer, after the batch):** 906 tests, 0 failures.
+  - **Advisory:** the race test is a probabilistic guard (about 7 in 9 detections).
+  - **Accepted window:** a crash between `start_or_resume/3` and `forwarded_at` re-enqueues the text once (at-least-once). Closing it needs an idempotency key inside `Fullstack.JidoMarketAgents`.
+  - **Risk:** item 1 (nullable `forwarded_at` column, reversible), item 3 (`receive_message/1` lost its `login_url:` option; the webhook controller is the only caller), item 4 (one transaction, the advisory lock, queue concurrency).
+- **L10 (2026-12-08) — user, verbatim:**
+
+~~~text
+go ahead with U2 when U1 is done
+~~~
+
+- **L11 (2026-12-08) — U2 design (parent, from reading the code; the writer may deviate if it records why).**
+  - **Evidence:**
+    - Replies are broadcast only after they commit (the commit gate, conversation.ex:1114).
+    - The broadcast carries in-memory maps without database ids (conversation.ex:318, 1645). So the relay treats a broadcast as a wake-up only, reads the persisted messages through `Conversations.list_messages/1` (which owns the ordering, conversations.ex:605), and keys the ledger on the message id.
+    - One reply is never persisted: the provider-free fallback whose commit failed (conversation.ex:1512). WhatsApp will not get it (accepted).
+  - **What to send:**
+    - Intake creates every WhatsApp conversation (whatsapp.ex:122), so every assistant message in one is a reply for WhatsApp. The web UI mirrors the same conversation, as the relay already does.
+    - The migration gives existing history `skipped` ledger rows, so nothing from before U2 is resent.
+  - **Mechanism:** a ledger row per chunk (and per notice). One flush job per conversation sends the pending rows in order on queue `whatsapp_outbound` with concurrency 1. The relay enqueues on every broadcast and once when it starts. A one-minute cron sweep covers replies no relay saw.
+  - **Bound:** the sweep expires pending rows older than 24 h (WhatsApp's free-form window) instead of retrying them forever.
+  - **Production plan (S3):** ordering across several nodes needs a per-conversation lock.
+  - **Rejected:**
+    - **An outbox inside `Fullstack.JidoMarketAgents`:** the dependency points the wrong way, and conversation.ex has uncommitted work in the main tree.
+    - **An always-on relay per conversation:** it needs a boot task and crash handling for the same guarantee.
+    - **The sweep alone:** at least a minute of extra latency.
+- **L12 (2026-12-08) — U2 writer evidence (elixir-expert-developer; uncommitted, verification pending).**
+  - **Deviations from L11:**
+    - **Flush job:** inserted whenever any row is pending, so a lost job is replaced.
+    - **Notices:** take the same per-conversation lock.
+    - **Old messages:** a message already older than 24 h with no row gets an `expired` row.
+    - **Job bound:** a job sends at most 20 rows, then queues a follow-up. `timeout/1` is 10 min.
+    - **Error labels:** 5xx → `{:error, :twilio_unavailable}`; transport error → `{:error, :twilio_unreachable}`; 429 → snooze 30 s; any other 4xx → the row is `failed` with `twilio_<code>` or `http_<status>`.
+  - **RED, then GREEN:**
+    - `outbound_test`: 13/13 RED, then GREEN.
+    - `outbound_worker_test`: 16/16 RED against a stub worker, then GREEN.
+    - `relay_test`: 11/11 RED (old options), then GREEN.
+    - `inbound_worker_test`: 6/14 RED, then 14/14 GREEN.
+    - `outbound_sweep_worker_test`: 8/8 RED, then GREEN.
+  - **Differential against `2578fd9`:** the chunker is identical on 19 inputs (1600/1601/5000 characters, no whitespace, multi-byte), and every notice text is identical.
+  - **Parent:**
+    - The webhook controller test was outside the writer's surfaces. I applied the writer's patch: drain `whatsapp_outbound` before asserting the reply.
+    - Channel, webhook and Oban tests: 105, 0 failures.
+  - **Full suite (944 tests):** the async phase hits DB pool queue timeouts under machine load (load average ~14 on 16 cores). The baseline `2578fd9` does it too: 0, 0, 1, 1, 11 and 23 failures in 6 runs.
+  - **Size:** 2,073 changed lines (code 988, tests 1,006, docs 79), so `size:exception`. Splitting out the sweep would still leave a core slice well over 400.
+  - **Risk:**
+    - item 1: new table plus a backfill into it only; `down` drops it;
+    - item 3: `Relay.ensure_started/2` options changed (InboundWorker is the only caller), and `Relay.chunk/1` moved to `Outbound.chunk/1`;
+    - item 4: per-conversation advisory lock, queue concurrency 1, job uniqueness, the at-least-once send window;
+    - item 5: Cron plugin and a new queue in the base config.
+- **L13 (2026-12-08) — U2 independent verification (elixir-expert-developer, scratch copy and DB): no blockers.**
+  - **Migration:** the backfill wrote `skipped` rows only for the active WhatsApp conversation's assistant messages. `down` drops the table and a re-migrate is clean. Nothing from history was sent.
+  - **At most once:** 12 concurrent enqueue, sweep and relay catch-up callers produced one row per chunk, in order, and one flush job (6 of 6 runs). Sequential flushes never resend.
+  - **Order:** a 4000-character reply goes out as 3 chunks, then the next reply. That holds across a 5xx retry.
+  - **Errors:**
+    - 5xx: the retry sends only the remaining rows;
+    - 429: snoozes 30 s;
+    - 400 with code 63016: the row is marked `twilio_63016` and the next row is still sent;
+    - transport error: `:twilio_unreachable`;
+    - missing identity: cancelled.
+  - **No reply lost:** the sweep sends a reply committed with no relay. A relay started later sends nothing more, and a discarded job is re-queued.
+  - **Privacy:** a secret text and a phone number never reached logs, job args, ledger rows or Oban's `errors`. The stage-notice link appears only in the sent body.
+  - **Preserved:** the chunker matches the base over 405 inputs, and every text is identical.
+  - **Expiry and sweep:** rows older than 24 h expire. The sweep makes 2 queries whatever the number of senders.
+  - **Suites:** focused run 105/0; full suite 944/0; U1 race test 3 of 3 passed.
+  - **Advisories:**
+    - **A1:** two parallel flushes send twice. That is the documented multi-node case; queue concurrency 1 is the only guard today.
+    - **A2:** replies to messages typed on the web UI now always reach WhatsApp (within 24 h). The base relay did this only while running. This was accepted in L11.
+    - **A3:** a rolling deploy could resend replies sent by old-code relays (production plan, S3).
+    - **A4:** 401, 403 and `not_configured` mark rows failed for good; the base also dropped them.
+    - **A5:** concurrency 1 serializes sends globally.
+    - **A6:** a test-harness ownership error in a parallel relay test.
+    - For the production plan: A1, A3 and A5 need a per-conversation lock; A4 could re-queue on credential errors.

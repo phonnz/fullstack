@@ -25,8 +25,8 @@ defmodule Fullstack.ObanFoundationTest do
       assert config.repo == Fullstack.Repo
     end
 
-    test "configures a single default queue" do
-      assert Application.fetch_env!(:fullstack, Oban)[:queues] == [default: 5]
+    test "configures the default queue with concurrency 5" do
+      assert Application.fetch_env!(:fullstack, Oban)[:queues][:default] == 5
     end
 
     test "prunes after 7 days and rescues stuck jobs after 30 minutes" do
