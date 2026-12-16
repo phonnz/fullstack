@@ -323,6 +323,67 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
     end
   end
 
+  describe "request logging" do
+    import ExUnit.CaptureLog
+
+    # Phoenix logs request parameters at :debug; the suite runs at :warning.
+    setup do
+      level = Logger.level()
+      Logger.configure(level: :debug)
+      on_exit(fn -> Logger.configure(level: level) end)
+    end
+
+    test "the webhook's PII parameters are filtered in Phoenix's request log", %{conn: conn} do
+      params =
+        "I sell artisan coffee in Puebla"
+        |> params("SMlog1")
+        |> Map.merge(%{
+          "WaId" => "5215512345678",
+          "ProfileName" => "Maria Lopez Hernandez",
+          "NumMedia" => "1",
+          "MediaUrl0" => "https://api.twilio.com/2010-04-01/Accounts/AC1/Messages/MM1/Media/ME1",
+          "MediaContentType0" => "audio/ogg"
+        })
+
+      log = capture_log([level: :debug], fn -> signed_post(conn, params) end)
+      parameters = parameters_line(log)
+
+      for key <- ~w(Body From To WaId ProfileName MediaUrl0) do
+        assert parameters =~ ~s("#{key}" => "[FILTERED]")
+      end
+
+      refute parameters =~ "artisan coffee"
+      refute parameters =~ "5215512345678"
+      refute parameters =~ "14155238886"
+      refute parameters =~ "Maria Lopez"
+      refute parameters =~ "api.twilio.com/2010"
+      # Non-sensitive ids stay readable for tracing.
+      assert parameters =~ ~s("MessageSid" => "SMlog1")
+    end
+
+    test "the WhatsApp login token path parameter is filtered", %{conn: conn} do
+      log = capture_log([level: :debug], fn -> get(conn, "/whatsapp/login/TOKEN-ABC-123") end)
+
+      assert parameters_line(log) =~ ~s("token" => "[FILTERED]")
+      refute parameters_line(log) =~ "TOKEN-ABC-123"
+    end
+
+    test "passwords stay filtered", %{conn: conn} do
+      params = %{"user" => %{"email" => "a@example.com", "password" => "hunter2-secret"}}
+      log = capture_log([level: :debug], fn -> post(conn, ~p"/users/log_in", params) end)
+
+      assert parameters_line(log) =~ ~s("password" => "[FILTERED]")
+      refute parameters_line(log) =~ "hunter2-secret"
+    end
+
+    # Phoenix's "Parameters:" line, the one `filter_parameters` governs. The
+    # rest of a :debug log (Ecto query bindings, the endpoint's request
+    # path) is outside that setting.
+    defp parameters_line(log) do
+      log |> String.split("\n") |> Enum.find("", &String.contains?(&1, "Parameters:"))
+    end
+  end
+
   # The relay queues the reply in the ledger asynchronously; wait for its
   # flush job, then run the outbound queue like Oban would.
   defp flush_outbound(tries \\ 40) do

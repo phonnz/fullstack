@@ -114,7 +114,10 @@ defmodule Fullstack.JidoMarketAgents.MessageBuffer do
     AgentTelemetry.emit(
       [:fullstack, :jido_market_agents, :message, :received],
       %{pending_count: length(state.pending)},
-      %{conversation_id: conversation_id, user_id: state.user_id, message: message}
+      Map.merge(
+        %{conversation_id: conversation_id, user_id: state.user_id},
+        message_shape(message)
+      )
     )
 
     broadcast_buffered(state, conversation_id)
@@ -152,6 +155,11 @@ defmodule Fullstack.JidoMarketAgents.MessageBuffer do
   end
 
   # Internal helpers
+
+  # Telemetry carries the shape of a message, never its content.
+  defp message_shape(message) when is_binary(message), do: %{bytes: byte_size(message)}
+  defp message_shape(message) when is_map(message), do: %{map_keys: map_size(message)}
+  defp message_shape(_message), do: %{}
 
   defp reset_debounce_timer(state) do
     if state.debounce_timer, do: Process.cancel_timer(state.debounce_timer)

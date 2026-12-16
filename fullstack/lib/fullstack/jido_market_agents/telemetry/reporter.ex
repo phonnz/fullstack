@@ -84,7 +84,7 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
     error ->
       Logger.warning(
         "market-agents telemetry reporter failed to format #{inspect(event)}: " <>
-          Exception.message(error)
+          inspect(error.__struct__)
       )
   end
 
@@ -100,7 +100,7 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
   # trace stays scannable.
 
   defp details("message.received", _measurements, metadata) do
-    ["user_id=", to_text(metadata[:user_id]), " ", message_shape(metadata[:message])]
+    ["user_id=", to_text(metadata[:user_id]), " ", message_shape(metadata)]
   end
 
   defp details("buffer.flushed", measurements, metadata) do
@@ -138,10 +138,11 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
 
   # The silent-drop probe. Logged at :warning because, unlike every other
   # line here, it means a response WAS produced and the UI threw it away.
+  # The payload is the response itself, so only the event name is logged.
   defp details("liveview.dropped", _measurements, metadata) do
     Logger.warning(
       "[agents #{correlation(metadata)}] liveview DROPPED an unmatched broadcast: " <>
-        inspect(metadata[:payload], limit: 5)
+        to_text(metadata[:event])
     )
 
     ["unmatched=", to_text(metadata[:event])]
@@ -178,7 +179,7 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
           "EXCEPTION ",
           duration_text(measurements),
           " ",
-          inspect(metadata[:reason], limit: 3)
+          inspect(AgentTelemetry.reason_label(metadata[:reason]))
         ]
 
       true ->
@@ -186,11 +187,11 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
     end
   end
 
-  defp safe_reason(reason) when is_atom(reason), do: to_text(reason)
-  defp safe_reason(reason) when is_tuple(reason), do: safe_reason(elem(reason, 0))
-  defp safe_reason(_reason), do: "redacted"
+  defp safe_reason(reason), do: reason |> AgentTelemetry.reason_label() |> to_text()
 
-  defp outcome_text(%{result: :error, reason: reason}), do: ["ERROR ", inspect(reason, limit: 3)]
+  defp outcome_text(%{result: :error, reason: reason}),
+    do: ["ERROR ", inspect(AgentTelemetry.reason_label(reason))]
+
   defp outcome_text(%{result: :error}), do: "ERROR"
   defp outcome_text(_metadata), do: "ok"
 
@@ -204,10 +205,10 @@ defmodule Fullstack.JidoMarketAgents.Telemetry.Reporter do
   # The pipeline accepts a string message (LLM extraction) or a map (fast
   # path, no LLM call). Which one it is changes the expected trace, so the
   # shape is reported instead of the content — message bodies are user
-  # data and do not belong in logs.
-  defp message_shape(message) when is_binary(message), do: "bytes=#{byte_size(message)}"
-  defp message_shape(message) when is_map(message), do: "map_keys=#{map_size(message)}"
-  defp message_shape(_message), do: "shape=unknown"
+  # data and do not belong in logs. The emitter supplies the size.
+  defp message_shape(%{bytes: bytes}), do: "bytes=#{bytes}"
+  defp message_shape(%{map_keys: keys}), do: "map_keys=#{keys}"
+  defp message_shape(_metadata), do: "shape=unknown"
 
   defp to_text(nil), do: "-"
   defp to_text(value) when is_binary(value), do: value

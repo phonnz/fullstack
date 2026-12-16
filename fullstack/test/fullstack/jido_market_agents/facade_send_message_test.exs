@@ -6,6 +6,8 @@ defmodule Fullstack.JidoMarketAgents.FacadeSendMessageTest do
   # a single named GenServer cannot be started twice.
   use ExUnit.Case, async: false
 
+  alias Fullstack.JidoMarketAgents.UntrustedText
+
   alias Fullstack.JidoMarketAgents
   alias Fullstack.JidoMarketAgents.Conversation
   alias Fullstack.JidoMarketAgents.RateLimiter
@@ -17,7 +19,7 @@ defmodule Fullstack.JidoMarketAgents.FacadeSendMessageTest do
 
   defp stub_mimo(responses, message, content) do
     owner = self()
-    Agent.update(responses, &Map.put(&1, message, {owner, content}))
+    Agent.update(responses, &Map.put(&1, UntrustedText.wrap(message), {owner, content}))
   end
 
   setup_all do
@@ -110,7 +112,8 @@ defmodule Fullstack.JidoMarketAgents.FacadeSendMessageTest do
                JidoMarketAgents.send_message(user_id, conversation_id, "three", [])
 
       assert_receive {:mimo_request, %{"messages" => mimo_messages}}, @debounce_ms + 500
-      assert %{"content" => ^merged} = List.last(mimo_messages)
+      assert %{"content" => content} = List.last(mimo_messages)
+      assert content == UntrustedText.wrap(merged)
 
       assert_receive {:extraction_complete, %{conversation_id: ^conversation_id}}, 2_000
     end

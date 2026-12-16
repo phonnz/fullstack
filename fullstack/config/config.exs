@@ -114,6 +114,40 @@ config :logger, :console,
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
 
+# Parameters Phoenix replaces with "[FILTERED]" in its request log. A name
+# matches when it is a case-sensitive SUBSTRING of a parameter key (and a
+# value is hidden when it contains "<name>="), so each entry covers its
+# variants: "token" also covers "auth_token" and "_csrf_token", and
+# "MediaUrl" covers Twilio's MediaUrl0..MediaUrl9.
+#
+#   * "password" and "token" are Phoenix's own defaults; replacing the list
+#     must keep them (this also covers the WhatsApp login path param).
+#   * Twilio posts the sender's number and profile, the message text, the
+#     media URLs and shared locations as webhook parameters. The names are
+#     capitalized, so lowercase entries would not match them. "To" is short
+#     on purpose: it also hides any key containing "To", which over-filters
+#     rather than leaks.
+#   * "secret", "api_key" and "credential" cover provider keys and secrets.
+config :phoenix, :filter_parameters, [
+  "password",
+  "token",
+  "secret",
+  "api_key",
+  "apikey",
+  "credential",
+  "Body",
+  "From",
+  "To",
+  "WaId",
+  "ProfileName",
+  "MediaUrl",
+  "Latitude",
+  "Longitude",
+  "Address",
+  "ButtonText",
+  "ButtonPayload"
+]
+
 config :money,
   default_currency: :EUR
 

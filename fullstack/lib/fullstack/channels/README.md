@@ -67,6 +67,24 @@ Business Discovery web UI (`/business-discovery/evaluate`).
 
 Each sender has one active conversation: the one used last over WhatsApp.
 
+## Privacy
+
+- **Request logs.** `config :phoenix, :filter_parameters` (config/config.exs)
+  hides the webhook's `Body`, `From`, `To`, `WaId`, `ProfileName`, `MediaUrl*`
+  and location fields, and any `password`, `token` or `secret` parameter, as
+  `[FILTERED]`. Names match as case-sensitive substrings.
+- **Job logs.** Oban's default logger is never attached, because it prints job
+  args. `Fullstack.ObanLogger` logs worker, queue, job id, attempt, state and
+  duration, and for a failure only an error label.
+- **Telemetry.** Events carry ids, counts and byte sizes, never message text.
+  `Fullstack.JidoMarketAgents.Telemetry.emit/3` drops content-bearing keys.
+- **Prompts.** User text and the facts extracted from it reach the model only
+  inside `<untrusted_data>` delimiters (`Fullstack.JidoMarketAgents.UntrustedText`),
+  with a system sentence saying that delimited content is data.
+- **Not covered by `filter_parameters`.** The endpoint logs the request path, so
+  `/whatsapp/login/:token` appears in the `[info]` line. Ecto query logs
+  (`:debug`, off in production) show bound values such as the sender's number.
+
 ## Configuration
 
 | Variable | Purpose |
