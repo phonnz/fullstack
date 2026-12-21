@@ -17,12 +17,28 @@ config :fullstack,
 # rescues jobs orphaned by a crashed node after 30 minutes.
 config :fullstack, Oban,
   repo: Fullstack.Repo,
-  queues: [default: 5, whatsapp_inbound: 5, whatsapp_outbound: 1],
+  queues: [default: 5, whatsapp_inbound: 5, whatsapp_outbound: 1, whatsapp_transcription: 2],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 24 * 60 * 60},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
     {Oban.Plugins.Cron, crontab: [{"* * * * *", Fullstack.Channels.WhatsApp.OutboundSweepWorker}]}
   ]
+
+# Speech to text for WhatsApp voice notes (MiMo-V2.5-ASR). The key and base URL
+# are set in runtime.exs from MIMO_API_KEY and MIMO_BASE_URL. The documented
+# default base URL is the one MimoClient uses (the subscription endpoint). The
+# documented languages are "auto", "zh" and "en"; Spanish support is unverified.
+config :fullstack, Fullstack.Transcription,
+  adapter: Fullstack.Transcription.MimoASR,
+  adapter_opts: [
+    model: "mimo-v2.5-asr",
+    language: "auto",
+    base_url: "https://token-plan-sgp.xiaomimimo.com/v1",
+    receive_timeout: 60_000
+  ],
+  max_duration_seconds: 300,
+  max_media_bytes: 16_000_000,
+  max_transcript_chars: 8_000
 
 # The web layer builds the one-time WhatsApp login links; the channel domain
 # calls it as {module, function} (arity 2: user, conversation id).

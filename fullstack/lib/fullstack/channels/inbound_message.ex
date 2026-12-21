@@ -6,6 +6,10 @@ defmodule Fullstack.Channels.InboundMessage do
   `forwarded_at` is set once the message text was handed to its conversation
   (see `Fullstack.Channels.WhatsApp.InboundWorker`); it stays `nil` for
   messages that need no forward (system replies) or not yet.
+
+  `transcribed_at` is set for a voice note in the transaction that enqueues
+  its transcript, and stays `nil` for text messages and for voice notes still
+  waiting for their transcription.
   """
   use Ecto.Schema
 
@@ -14,6 +18,7 @@ defmodule Fullstack.Channels.InboundMessage do
     field :channel, :string
     field :external_id, :string
     field :forwarded_at, :utc_datetime
+    field :transcribed_at, :utc_datetime
 
     timestamps(updated_at: false)
   end

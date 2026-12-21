@@ -33,6 +33,16 @@ if config_env() != :test do
     webhook_base_url: System.get_env("TWILIO_WEBHOOK_BASE_URL")
 end
 
+# Speech to text for WhatsApp voice notes (MiMo-V2.5-ASR). Without a key the
+# voice note job tells the sender it could not be processed. The base URL
+# defaults to the one in config.exs; test config uses a fake key and a stub.
+if config_env() != :test do
+  config :fullstack, Fullstack.Transcription,
+    adapter_opts:
+      [api_key: System.get_env("MIMO_API_KEY")] ++
+        if(url = System.get_env("MIMO_BASE_URL"), do: [base_url: url], else: [])
+end
+
 if config_env() == :prod do
   database_url =
     System.get_env("DATABASE_URL") ||

@@ -6,7 +6,7 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
   alias Fullstack.Accounts.User
   alias Fullstack.Repo
   alias Fullstack.Channels.{Identity, InboundMessage, Twilio}
-  alias Fullstack.Channels.WhatsApp.InboundWorker
+  alias Fullstack.Channels.WhatsApp.{InboundWorker, TranscriptionWorker}
   alias Fullstack.JidoMarketAgents.{ConversationSupervisor, MessageBufferSupervisor}
   alias Fullstack.JidoMarketAgents.Conversations.Record
 
@@ -227,7 +227,9 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
     test "a message without text gets a text-only notice", %{conn: conn} do
       conn = signed_post(conn, params("", "SM1"))
 
-      assert response(conn, 200) =~ "<Message>For now I can only read text messages."
+      assert response(conn, 200) =~
+               "<Message>For now I can only read text messages and voice notes."
+
       assert identity().active_conversation_id == nil
       assert Repo.aggregate(InboundMessage, :count) == 1
       refute_enqueued(worker: InboundWorker)
@@ -320,6 +322,80 @@ defmodule FullstackWeb.TwilioWebhookControllerTest do
 
       assert response(retry, 200) =~ "<Response></Response>"
       assert [_job] = all_enqueued(worker: InboundWorker)
+    end
+  end
+
+  describe "media" do
+    @media_url "https://api.twilio.com/2010-04-01/Accounts/AC1/Messages/MM1/Media/ME1"
+
+    defp media_params(sid, type, extra \\ %{}) do
+      ""
+      |> params(sid)
+      |> Map.merge(%{"NumMedia" => "1", "MediaUrl0" => @media_url, "MediaContentType0" => type})
+      |> Map.merge(extra)
+    end
+
+    test "a signed voice note is acknowledged and queued for transcription", %{conn: conn} do
+      conn = signed_post(conn, media_params("SMv1", "audio/ogg"))
+
+      assert response(conn, 200) =~ "<Response></Response>"
+      identity = identity()
+
+      assert [%{args: args}] = all_enqueued(worker: TranscriptionWorker)
+
+      assert args == %{
+               "message_sid" => "SMv1",
+               "identity_id" => identity.id,
+               "conversation_id" => identity.active_conversation_id,
+               "media_url" => @media_url,
+               "content_type" => "audio/ogg"
+             }
+
+      assert Repo.aggregate(InboundMessage, :count) == 1
+      refute_enqueued(worker: InboundWorker)
+    end
+
+    test "a duplicate delivery of the voice note is acknowledged without a second job",
+         %{conn: conn} do
+      signed_post(conn, media_params("SMv1", "audio/ogg"))
+      conn = signed_post(build_conn(), media_params("SMv1", "audio/ogg"))
+
+      assert response(conn, 200) =~ "<Response></Response>"
+      assert [_one] = all_enqueued(worker: TranscriptionWorker)
+      assert Repo.aggregate(InboundMessage, :count) == 1
+    end
+
+    test "an unsigned voice note changes nothing", %{conn: conn} do
+      conn = post(conn, @path, media_params("SMv1", "audio/ogg"))
+
+      assert response(conn, 403) == ""
+      assert Repo.aggregate(InboundMessage, :count) == 0
+      refute_enqueued(worker: TranscriptionWorker)
+    end
+
+    test "media that is not audio gets an immediate reply and nothing is queued", %{conn: conn} do
+      conn = signed_post(conn, media_params("SMi1", "image/jpeg"))
+
+      assert response(conn, 200) =~
+               "<Message>For now I can only read text messages and voice notes."
+
+      refute_enqueued(worker: TranscriptionWorker)
+      refute_enqueued(worker: InboundWorker)
+    end
+
+    test "a message that says it has no media is not treated as a voice note", %{conn: conn} do
+      conn = signed_post(conn, media_params("SMn1", "audio/ogg", %{"NumMedia" => "0"}))
+
+      assert response(conn, 200) =~ "<Message>For now I can only read text messages"
+      refute_enqueued(worker: TranscriptionWorker)
+    end
+
+    test "a text message is queued as text, as before", %{conn: conn} do
+      conn = signed_post(conn, params("I sell coffee", "SMt1"))
+
+      assert response(conn, 200) =~ "<Response></Response>"
+      assert [%{args: %{"text" => "I sell coffee"}}] = all_enqueued(worker: InboundWorker)
+      refute_enqueued(worker: TranscriptionWorker)
     end
   end
 

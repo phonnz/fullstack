@@ -25,7 +25,8 @@ Business Discovery web UI (`/business-discovery/evaluate`).
    transaction back and replies with "Something went wrong on our side.
    Please send your message again."; an exception rolls it back and answers
    500. Either way Twilio's retry of the same `MessageSid` is processed as
-   new. The new-sender cap, the text-only notice and the bare-command
+   new. The new-sender cap, the "text and voice notes only" notice (a message
+   with no text and no audio, such as an image) and the bare-command
    acknowledgement are immediate TwiML and enqueue nothing.
 4. `InboundWorker` forwards the text: it starts the conversation's `Relay`
    first (so it listens before any reply is broadcast) and then enqueues the
@@ -66,6 +67,46 @@ Business Discovery web UI (`/business-discovery/evaluate`).
    "Continue" button. The POST logs the user in and opens the conversation.
 
 Each sender has one active conversation: the one used last over WhatsApp.
+
+## Voice notes
+
+A message with no text and an `audio/*` attachment (`NumMedia`, `MediaUrl0`,
+`MediaContentType0`) takes the same transaction as a text, but inserts a
+`TranscriptionWorker` job (queue `whatsapp_transcription`, concurrency 2)
+instead of an `InboundWorker` job. Text always wins: a message with text is
+handled as text even when media comes with it. A duplicate `MessageSid` is a
+no-op, as for text.
+
+The job:
+
+1. downloads the media with the Twilio credentials, only from an `https` URL
+   on `api.twilio.com` (`:media_hosts`), up to `max_media_bytes` (16 MB);
+2. `Fullstack.Transcription` converts it with `ffmpeg` to mono 16 kHz MP3
+   (`ffprobe` first rejects non-audio, corrupted files and recordings over
+   `max_duration_seconds`, 300 by default), sends it to MiMo-V2.5-ASR, and
+   validates the text (UTF-8, control characters dropped, trimmed, not empty,
+   at most `max_transcript_chars`);
+3. in one transaction sets `transcribed_at` on the inbound row and inserts the
+   `InboundWorker` job with the transcript. A retried job never enqueues the
+   transcript twice, and `forwarded_at` keeps the forward itself once-only.
+
+Timeouts, 5xx and transport errors retry with backoff (5 attempts); 429
+snoozes. Permanent failures cancel the job and tell the sender through the
+outbound ledger: `voice_unsupported`, `voice_failed` (corrupted audio, a bad
+URL, a provider rejection), `voice_too_long` and `voice_empty`. The last
+failed attempt sends `voice_failed`.
+
+Audio is never stored: it lives in memory and in a private temporary directory
+that is removed before the job returns. Logs carry the message id and an error
+label, never the transcript, the media URL or the phone number. The
+transcript is stored in the `InboundWorker` job args like any message text,
+until the Oban pruner removes the job after 7 days.
+
+Requirements: `ffmpeg` and `ffprobe` on the host (the production image has
+neither yet), `MIMO_API_KEY`, and optionally `MIMO_BASE_URL` (default: the
+subscription endpoint `MimoClient` uses). Speaker labels are not requested:
+the provider's plain text is used as is. MiMo-V2.5-ASR documents the
+languages `auto`, `zh` and `en`; Spanish is unverified.
 
 ## Privacy
 

@@ -171,6 +171,44 @@ defmodule Fullstack.Channels.WhatsApp.OutboundTest do
     end
   end
 
+  describe "voice note notices" do
+    @voice_keys [:voice_failed, :voice_unsupported, :voice_too_long, :voice_empty]
+
+    test "each key is recorded as a notice row with its own text",
+         %{identity: identity, conversation_id: id} do
+      for key <- @voice_keys, do: assert(:ok = Outbound.enqueue_notice(identity.id, id, key))
+
+      rows = rows(identity.id)
+      assert Enum.map(rows, & &1.notice) == Enum.map(@voice_keys, &Atom.to_string/1)
+      assert Enum.all?(rows, &(&1.kind == :notice and &1.status == :pending))
+
+      texts =
+        for row <- rows do
+          assert {:ok, text} = Outbound.text_for(row, identity)
+          text
+        end
+
+      assert length(Enum.uniq(texts)) == length(@voice_keys)
+      assert Enum.all?(texts, &String.contains?(&1, "text"))
+    end
+
+    test "the existing notices keep their text" do
+      assert Outbound.notice_text("resend") ==
+               "Something went wrong on our side. Please send your message again."
+
+      assert Outbound.notice_text("rate_limited") ==
+               "You are sending messages faster than I can process them. " <>
+                 "I will answer as soon as possible."
+
+      assert Outbound.notice_text("nope") == nil
+    end
+
+    test "an unknown key is refused", %{identity: identity, conversation_id: id} do
+      assert_raise FunctionClauseError, fn -> Outbound.enqueue_notice(identity.id, id, :nope) end
+      assert rows(identity.id) == []
+    end
+  end
+
   describe "chunk/1" do
     test "returns short text whole, trimmed" do
       assert Outbound.chunk("  hello  ") == ["hello"]

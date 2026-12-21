@@ -10,14 +10,24 @@ defmodule Fullstack.Channels.WhatsApp do
   queues the replies for `Fullstack.Channels.WhatsApp.OutboundWorker`) and enqueues the text through
   `Conversations.start_or_resume/3`, the same entry point the web UI uses.
 
+  ## Voice notes
+
+  A message with no text and an `audio/*` attachment (`:media`) follows the
+  same transaction, but the job it inserts is a
+  `Fullstack.Channels.WhatsApp.TranscriptionWorker`, which downloads and
+  transcribes the audio and later enqueues the transcript as an
+  `InboundWorker` job. Text always wins: a command or a message with text is
+  handled as before even when media comes with it. Media that is not audio,
+  with no text, gets the immediate reply.
+
   Because the dedupe row, the identity, the conversation and the job commit
   together, any error or exception in the synchronous phase leaves nothing
   behind and Twilio's retry of the same `MessageSid` is processed as new. A
   duplicate `MessageSid` returns `:noreply` and has no side effect.
 
   Returns `{:reply, text}` when the sender should get an immediate system
-  reply (sent by the webhook as TwiML): the new-sender cap, text-only
-  notice, bare-command acknowledgement, and the failure text when the
+  reply (sent by the webhook as TwiML): the new-sender cap, the
+  text-and-voice-notes-only notice (for messages with neither text nor audio), bare-command acknowledgement, and the failure text when the
   synchronous phase returned an error (its work is rolled back). Returns
   `:noreply` when the answer will come from the agents through the relay.
   Exceptions roll the transaction back and propagate, so the webhook
@@ -32,18 +42,25 @@ defmodule Fullstack.Channels.WhatsApp do
   alias Fullstack.Accounts.User
   alias Fullstack.Channels
   alias Fullstack.Channels.Identity
-  alias Fullstack.Channels.WhatsApp.InboundWorker
+  alias Fullstack.Channels.WhatsApp.{InboundWorker, TranscriptionWorker}
   alias Fullstack.JidoMarketAgents.Conversations
   alias Fullstack.Repo
 
   @channel "whatsapp"
 
   @new_conversation_text "Started a new conversation. Tell me about your business idea."
-  @text_only_text "For now I can only read text messages. Please send your answer as text."
+  @text_only_text "For now I can only read text messages and voice notes. " <>
+                    "Please send your answer as text or as a voice note."
   @cap_text "We are receiving many new conversations right now. Please try again in an hour."
   @failure_text "Something went wrong on our side. Please send your message again."
 
-  @type inbound :: %{from: String.t(), body: String.t() | nil, message_sid: String.t()}
+  @type media :: %{url: String.t(), content_type: String.t()}
+  @type inbound :: %{
+          required(:from) => String.t(),
+          required(:body) => String.t() | nil,
+          required(:message_sid) => String.t(),
+          optional(:media) => media() | nil
+        }
 
   @doc "The text asking the sender to resend a message that could not be processed."
   @spec failure_text() :: String.t()
@@ -52,7 +69,7 @@ defmodule Fullstack.Channels.WhatsApp do
   @doc "Handles one inbound message."
   @spec receive_message(inbound()) :: {:reply, String.t()} | :noreply
   def receive_message(%{from: from, message_sid: sid} = inbound) do
-    case Repo.transaction(fn -> intake(from, sid, inbound[:body] || "") end) do
+    case Repo.transaction(fn -> intake(from, sid, inbound[:body] || "", inbound[:media]) end) do
       {:ok, reply} ->
         reply
 
@@ -65,17 +82,17 @@ defmodule Fullstack.Channels.WhatsApp do
     end
   end
 
-  defp intake(from, sid, body) do
+  defp intake(from, sid, body, media) do
     case Channels.record_inbound(@channel, sid) do
       :duplicate -> :noreply
-      :new -> handle_new(from, sid, body)
+      :new -> handle_new(from, sid, body, media)
     end
   end
 
-  defp handle_new(from, sid, body) do
+  defp handle_new(from, sid, body, media) do
     case Channels.resolve_identity(@channel, from) do
       {:ok, identity} ->
-        handle_command(identity, sid, Channels.parse_command(body))
+        handle_command(identity, sid, Channels.parse_command(body), media)
 
       {:error, :new_user_cap_reached} ->
         {:reply, @cap_text}
@@ -85,22 +102,51 @@ defmodule Fullstack.Channels.WhatsApp do
     end
   end
 
-  defp handle_command(identity, _sid, {:new_conversation, ""}) do
+  defp handle_command(identity, _sid, {:new_conversation, ""}, _media) do
     case Channels.set_active_conversation(identity, nil) do
       {:ok, _identity} -> {:reply, @new_conversation_text}
       {:error, reason} -> abort(:new_conversation, reason)
     end
   end
 
-  defp handle_command(identity, sid, {:new_conversation, text}) do
+  defp handle_command(identity, sid, {:new_conversation, text}, _media) do
     case Channels.set_active_conversation(identity, nil) do
       {:ok, identity} -> enqueue_forward(identity, sid, text)
       {:error, reason} -> abort(:new_conversation, reason)
     end
   end
 
-  defp handle_command(_identity, _sid, {:message, ""}), do: {:reply, @text_only_text}
-  defp handle_command(identity, sid, {:message, text}), do: enqueue_forward(identity, sid, text)
+  defp handle_command(identity, sid, {:message, ""}, %{content_type: type, url: url} = media)
+       when is_binary(type) and is_binary(url) do
+    if audio?(media),
+      do: enqueue_transcription(identity, sid, media),
+      else: {:reply, @text_only_text}
+  end
+
+  defp handle_command(_identity, _sid, {:message, ""}, _media), do: {:reply, @text_only_text}
+
+  defp handle_command(identity, sid, {:message, text}, _media),
+    do: enqueue_forward(identity, sid, text)
+
+  defp audio?(%{content_type: type}), do: String.starts_with?(String.downcase(type), "audio/")
+
+  defp enqueue_transcription(identity, sid, %{url: url, content_type: type}) do
+    with {:ok, conversation_id} <- active_conversation(identity),
+         {:ok, _job} <-
+           %{
+             message_sid: sid,
+             identity_id: identity.id,
+             conversation_id: conversation_id,
+             media_url: url,
+             content_type: type
+           }
+           |> TranscriptionWorker.build()
+           |> Oban.insert() do
+      :noreply
+    else
+      {:error, reason} -> abort(:transcription, reason)
+    end
+  end
 
   defp enqueue_forward(identity, sid, text) do
     with {:ok, conversation_id} <- active_conversation(identity),
