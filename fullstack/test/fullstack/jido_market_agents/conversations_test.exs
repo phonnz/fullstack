@@ -8,9 +8,9 @@ defmodule Fullstack.JidoMarketAgents.ConversationsTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Ecto.Adapters.SQL
 
-  # `timestamps()` on these schemas has second granularity, so rows created
-  # back-to-back in the same test can share an `inserted_at`. Force distinct,
-  # explicit timestamps rather than sleeping, so ordering assertions are real.
+  # `Record` timestamps have second granularity, so rows created back-to-back
+  # in the same test can share an `inserted_at`. Force distinct, explicit
+  # timestamps rather than sleeping, so ordering assertions are real.
   defp force_inserted_at(%Record{id: id} = record, naive_datetime) do
     naive_datetime = NaiveDateTime.truncate(naive_datetime, :second)
 
@@ -23,8 +23,10 @@ defmodule Fullstack.JidoMarketAgents.ConversationsTest do
     %{record | inserted_at: naive_datetime}
   end
 
+  # `Message` timestamps have microsecond precision: whole seconds, stored with
+  # that precision, so the returned struct equals the row read back.
   defp force_message_inserted_at(message, naive_datetime) do
-    naive_datetime = NaiveDateTime.truncate(naive_datetime, :second)
+    naive_datetime = %{NaiveDateTime.truncate(naive_datetime, :second) | microsecond: {0, 6}}
 
     {1, _} =
       Repo.update_all(
@@ -297,6 +299,22 @@ defmodule Fullstack.JidoMarketAgents.ConversationsTest do
 
       assert Conversations.list_messages(record.id) |> Enum.map(& &1.content) ==
                ["first", "second", "third"]
+    end
+
+    # A turn saves the user's message and the assistant's reply in one
+    # transaction, well within the same second. They must still come back in
+    # the order they were appended, with distinct `inserted_at` values: a tie
+    # on `inserted_at` leaves their order up to Postgres.
+    test "keeps the order of messages appended within the same second" do
+      user = user_fixture()
+      {:ok, record} = Conversations.create(user.id)
+
+      {:ok, _} = Conversations.append_message(record.id, %{role: "user", content: "question"})
+      {:ok, _} = Conversations.append_message(record.id, %{role: "assistant", content: "reply"})
+
+      assert [question, reply] = Conversations.list_messages(record.id)
+      assert {question.content, reply.content} == {"question", "reply"}
+      assert NaiveDateTime.compare(question.inserted_at, reply.inserted_at) == :lt
     end
 
     test "returns an empty list for a conversation with no messages" do
