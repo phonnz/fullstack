@@ -41,7 +41,14 @@ defmodule FullstackWeb.HomeLiveTest do
   end
 
   describe "get_fib" do
-    for value <- ["-5", "abc", "50"] do
+    test "starts at 30 and computes it on mount", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      assert has_element?(view, ~s(form[phx-submit=get_fib] input[value="30"]))
+      assert render_async(view, 5_000) =~ "= 832040"
+    end
+
+    for value <- ["-5", "abc", "36", "49"] do
       test "answers #{inspect(value)} with the range message instead of computing",
            %{conn: conn} do
         {:ok, view, _html} = live(conn, ~p"/")
@@ -50,7 +57,7 @@ defmodule FullstackWeb.HomeLiveTest do
         |> element("form[phx-submit=get_fib]")
         |> render_submit(%{"from" => unquote(value)})
 
-        assert render_async(view, 1_000) =~ "Only values from 0 to 49"
+        assert render_async(view, 1_000) =~ "Only values from 0 to 35"
         assert Process.alive?(view.pid)
       end
     end
@@ -63,6 +70,16 @@ defmodule FullstackWeb.HomeLiveTest do
       |> render_submit(%{"from" => "10"})
 
       assert render_async(view, 1_000) =~ "= 55"
+    end
+
+    test "still computes the top of the range", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      view
+      |> element("form[phx-submit=get_fib]")
+      |> render_submit(%{"from" => "35"})
+
+      assert render_async(view, 5_000) =~ "= 9227465"
     end
   end
 end
