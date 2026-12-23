@@ -78,35 +78,17 @@ defmodule Fullstack.Accounts do
     %User{}
     |> User.registration_changeset(attrs)
     |> Repo.insert()
-    |> maybe_grant_bootstrap_admin()
   end
 
   @doc """
   Registers a user created by a messaging channel. Unlike `register_user/1`
-  it accepts the reserved `.invalid` placeholder emails, and it never grants
-  the bootstrap admin role.
+  it accepts the reserved `.invalid` placeholder emails.
   """
   def register_channel_user(attrs) do
     %User{}
     |> User.registration_changeset(attrs, allow_reserved_domain: true)
     |> Repo.insert()
   end
-
-  # The role cannot ride in on the registration changeset (see
-  # User.role_changeset/2), so a configured bootstrap admin is promoted in a
-  # second write immediately after insert. An {:error, changeset} passes
-  # straight through, leaving register_user/1's contract unchanged.
-  defp maybe_grant_bootstrap_admin({:ok, %User{} = user}) do
-    if bootstrap_admin_email?(user.email) do
-      user
-      |> User.role_changeset(%{role: :admin})
-      |> Repo.update()
-    else
-      {:ok, user}
-    end
-  end
-
-  defp maybe_grant_bootstrap_admin(other), do: other
 
   @doc """
   Returns true when the given user holds the `:admin` role.
@@ -159,10 +141,12 @@ defmodule Fullstack.Accounts do
 
   @doc """
   Grants the `:admin` role to every configured bootstrap admin that already
-  exists, and returns `{promoted_count, nil}`.
+  exists and has confirmed their email, and returns `{promoted_count, nil}`.
 
-  Idempotent: users already holding `:admin` are excluded, so a second run
-  promotes nobody. A no-op when nothing is configured.
+  Unconfirmed accounts are skipped: registering an address does not prove
+  control of its inbox. Idempotent: users already holding `:admin` are
+  excluded, so a second run promotes nobody. A no-op when nothing is
+  configured.
 
   Called by the `add_user_role` migration and safe to re-run from a console
   or seed script.
@@ -178,6 +162,7 @@ defmodule Fullstack.Accounts do
         User
         |> where([u], fragment("lower(?::text)", u.email) in ^normalized)
         |> where([u], u.role != :admin)
+        |> where([u], not is_nil(u.confirmed_at))
         |> Repo.update_all(set: [role: :admin])
     end
   end
@@ -378,7 +363,8 @@ defmodule Fullstack.Accounts do
   Confirms a user by the given token.
 
   If the token matches, the user account is marked as confirmed
-  and the token is deleted.
+  and the token is deleted. A configured bootstrap admin email is granted
+  the `:admin` role in the same transaction.
   """
   def confirm_user(token) do
     with {:ok, query} <- UserToken.verify_email_token_query(token, "confirm"),
@@ -390,10 +376,24 @@ defmodule Fullstack.Accounts do
     end
   end
 
+  # A configured bootstrap admin is promoted here, on confirmation, and not
+  # at registration: only confirming proves control of the inbox, so whoever
+  # registers the address first cannot claim the role. The role cannot ride
+  # in on a user-facing changeset (see User.role_changeset/2).
   defp confirm_user_multi(user) do
     Ecto.Multi.new()
-    |> Ecto.Multi.update(:user, User.confirm_changeset(user))
+    |> Ecto.Multi.update(:user, confirm_changeset(user))
     |> Ecto.Multi.delete_all(:tokens, UserToken.by_user_and_contexts_query(user, ["confirm"]))
+  end
+
+  defp confirm_changeset(user) do
+    changeset = User.confirm_changeset(user)
+
+    if bootstrap_admin_email?(user.email) do
+      User.role_changeset(changeset, %{role: :admin})
+    else
+      changeset
+    end
   end
 
   ## Reset password

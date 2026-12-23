@@ -506,6 +506,11 @@ defmodule Fullstack.AccountsTest do
     end
   end
 
+  defp confirmed_user_fixture(attrs) do
+    {:ok, user} = attrs |> user_fixture() |> User.confirm_changeset() |> Repo.update()
+    user
+  end
+
   # Swaps :bootstrap_admin_emails for the duration of `fun` and always
   # restores the previous value, so a failing assertion cannot leak
   # configuration into other tests.
@@ -575,13 +580,48 @@ defmodule Fullstack.AccountsTest do
       end)
     end
 
-    test "registering a configured bootstrap email grants the :admin role" do
+    test "registering a configured bootstrap email keeps the :user role until confirmed" do
+      # Registration does not prove control of the inbox, so whoever registers
+      # the address first must not become an admin.
       with_bootstrap_admins(["boss@example.com"], fn ->
         {:ok, user} =
           Accounts.register_user(valid_user_attributes(email: "BOSS@example.com"))
 
-        assert user.role == :admin
+        assert user.role == :user
+        assert Repo.get!(User, user.id).role == :user
+        refute Accounts.admin?(user)
+      end)
+    end
+
+    test "confirming a configured bootstrap email grants the :admin role" do
+      with_bootstrap_admins(["boss@example.com"], fn ->
+        {:ok, user} =
+          Accounts.register_user(valid_user_attributes(email: "BOSS@example.com"))
+
+        token =
+          extract_user_token(fn url ->
+            Accounts.deliver_user_confirmation_instructions(user, url)
+          end)
+
+        assert {:ok, confirmed} = Accounts.confirm_user(token)
+        assert confirmed.confirmed_at
+        assert confirmed.role == :admin
         assert Repo.get!(User, user.id).role == :admin
+      end)
+    end
+
+    test "confirming any other email keeps the :user role" do
+      with_bootstrap_admins(["boss@example.com"], fn ->
+        user = user_fixture(email: "someone@example.com")
+
+        token =
+          extract_user_token(fn url ->
+            Accounts.deliver_user_confirmation_instructions(user, url)
+          end)
+
+        assert {:ok, confirmed} = Accounts.confirm_user(token)
+        assert confirmed.role == :user
+        assert Repo.get!(User, user.id).role == :user
       end)
     end
 
@@ -602,8 +642,8 @@ defmodule Fullstack.AccountsTest do
     end
 
     test "promote_bootstrap_admins/0 promotes existing users and is idempotent" do
-      user = user_fixture(email: "boss@example.com")
-      other = user_fixture(email: "someone@example.com")
+      user = confirmed_user_fixture(email: "boss@example.com")
+      other = confirmed_user_fixture(email: "someone@example.com")
 
       with_bootstrap_admins(["boss@example.com"], fn ->
         assert {1, _} = Accounts.promote_bootstrap_admins()
@@ -613,6 +653,17 @@ defmodule Fullstack.AccountsTest do
         # Running twice must not fail or change anything further.
         assert {0, _} = Accounts.promote_bootstrap_admins()
         assert Repo.get!(User, user.id).role == :admin
+      end)
+    end
+
+    test "promote_bootstrap_admins/0 skips a bootstrap email that is not confirmed" do
+      # Seeds call this on deploy: an unconfirmed squatter on the address
+      # must not be promoted by it.
+      user = user_fixture(email: "boss@example.com")
+
+      with_bootstrap_admins(["boss@example.com"], fn ->
+        assert {0, _} = Accounts.promote_bootstrap_admins()
+        assert Repo.get!(User, user.id).role == :user
       end)
     end
 
