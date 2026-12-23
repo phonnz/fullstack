@@ -8,8 +8,10 @@ defmodule FullstackWeb.HomeLive.Urls do
       {:ok, destiny} ->
         {:ok, redirect(socket, external: destiny)}
 
+      # Home, not the short-link listing: that page is admin-only, and "/urls"
+      # itself would land back on this catch-all as an unknown key.
       {:error, :not_found} ->
-        {:ok, push_navigate(socket, to: ~p"/urls")}
+        {:ok, push_navigate(socket, to: ~p"/")}
     end
   end
 
