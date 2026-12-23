@@ -8,6 +8,8 @@ defmodule FullstackWeb.HomeLive.Index do
   alias Fullstack.Services.Counters
   import FullstackWeb.CustomComponents
 
+  @fib_range_message "Only values from 0 to 49"
+
   @impl true
   def mount(_params, session, socket) do
     if connected?(socket) do
@@ -82,7 +84,7 @@ defmodule FullstackWeb.HomeLive.Index do
 
   @impl true
   def handle_info({:set_identified_counter, tmp_id}, socket) do
-    {:noreply, assign(socket, :identified, init_counter(:identified, String.to_atom(tmp_id)))}
+    {:noreply, assign(socket, :identified, init_counter(:identified, tmp_id))}
   end
 
   @impl true
@@ -141,11 +143,11 @@ defmodule FullstackWeb.HomeLive.Index do
   end
 
   defp increase(counter_id, socket) when counter_id in ["identified", "centralized"] do
-    Counters.increase(String.to_atom(socket.assigns.tmp_id), String.to_atom(counter_id))
+    Counters.increase(socket.assigns.tmp_id, String.to_existing_atom(counter_id))
   end
 
   defp decrease(counter_id, socket) when counter_id in ["identified", "centralized"] do
-    Counters.decrease(String.to_atom(socket.assigns.tmp_id), String.to_atom(counter_id))
+    Counters.decrease(socket.assigns.tmp_id, String.to_existing_atom(counter_id))
   end
 
   defp decrease(counter_id, socket) when counter_id == "local" do
@@ -159,6 +161,9 @@ defmodule FullstackWeb.HomeLive.Index do
     {counter, value}
   end
 
+  # The visitor id stays a string: it is unique per session, and atoms are
+  # never garbage-collected, so one atom per visitor would eventually exhaust
+  # the atom table and stop the node.
   defp tmp_id(%{"_csrf_token" => token}) do
     tmp_id = token |> String.downcase() |> String.slice(1..14)
     send(self(), {:set_identified_counter, tmp_id})
@@ -177,20 +182,21 @@ defmodule FullstackWeb.HomeLive.Index do
   end
 
   defp compute_fib(value) when is_binary(value) do
-    value
-    |> String.to_integer()
-    |> compute_fib()
+    case Integer.parse(value) do
+      {n, ""} -> compute_fib(n)
+      _ -> @fib_range_message
+    end
   end
 
   defp compute_fib(value) when value in [0, 1], do: value
 
-  defp compute_fib(value) when value < 50 do
+  # Negative values never reach a base case, so they are rejected with the
+  # same message as values above the range.
+  defp compute_fib(value) when value in 2..49 do
     compute_fib(value - 1) + compute_fib(value - 2)
   end
 
-  defp compute_fib(_value) do
-    "Only under 50 values"
-  end
+  defp compute_fib(_value), do: @fib_range_message
 
   attr :logo, Fullstack.EcosystemLogo, required: true
 
