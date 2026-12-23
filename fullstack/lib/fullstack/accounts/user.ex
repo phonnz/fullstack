@@ -49,7 +49,7 @@ defmodule Fullstack.Accounts.User do
   `:role` is deliberately absent from `registration_changeset/3` and every
   other user-facing changeset: it is a privilege, not a profile attribute,
   so it can only be set through this function. Call sites are expected to
-  be administrative (seeds, the bootstrap-admin hook, a console) — never a
+  be administrative (seeds, bootstrap-admin confirmation, a console) — never a
   form submission.
   """
   def role_changeset(user, attrs) do
