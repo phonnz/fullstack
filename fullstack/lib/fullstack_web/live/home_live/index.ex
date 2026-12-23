@@ -8,7 +8,12 @@ defmodule FullstackWeb.HomeLive.Index do
   alias Fullstack.Services.Counters
   import FullstackWeb.CustomComponents
 
-  @fib_range_message "Only values from 0 to 49"
+  # This page computes Fibonacci naively, in time exponential in n, for any
+  # anonymous visitor. 35 keeps one request well under a second of CPU; 49
+  # cost about a minute.
+  @max_fib 35
+  @default_fib 30
+  @fib_range_message "Only values from 0 to #{@max_fib}"
 
   @impl true
   def mount(_params, session, socket) do
@@ -29,8 +34,8 @@ defmodule FullstackWeb.HomeLive.Index do
       |> assign(:local, 0)
       |> assign(:identified, 0)
       |> assign(:centralized, init_counter(:centralized))
-      |> assign(:fib_form, to_form(%{"from" => 40}))
-      |> assign_async(:fib_result, fn -> {:ok, %{fib_result: get_fib(40)}} end)
+      |> assign(:fib_form, to_form(%{"from" => @default_fib}))
+      |> assign_async(:fib_result, fn -> {:ok, %{fib_result: get_fib(@default_fib)}} end)
       |> assign(:phrase, "")
       |> start_or_connect_phrases_service()
 
@@ -192,7 +197,7 @@ defmodule FullstackWeb.HomeLive.Index do
 
   # Negative values never reach a base case, so they are rejected with the
   # same message as values above the range.
-  defp compute_fib(value) when value in 2..49 do
+  defp compute_fib(value) when value in 2..@max_fib do
     compute_fib(value - 1) + compute_fib(value - 2)
   end
 
