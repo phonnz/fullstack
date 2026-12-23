@@ -6,6 +6,9 @@ defmodule Fullstack.JidoMarketAgents.FacadeSendMessageTest do
   # a single named GenServer cannot be started twice.
   use ExUnit.Case, async: false
 
+  # Conversations started here run under the shared ConversationSupervisor.
+  setup {Fullstack.ConversationIsolation, :setup_isolation}
+
   alias Fullstack.JidoMarketAgents
   alias Fullstack.JidoMarketAgents.Conversation
   alias Fullstack.JidoMarketAgents.RateLimiter

@@ -40,6 +40,10 @@ defmodule Fullstack.DataCase do
   def setup_sandbox(tags) do
     pid = Sandbox.start_owner!(Fullstack.Repo, shared: not tags[:async])
     on_exit(fn -> Sandbox.stop_owner(pid) end)
+
+    # Registered after the owner's on_exit, so the test's conversations stop
+    # while its sandbox owner is still alive (see Fullstack.ConversationIsolation).
+    unless tags[:async], do: Fullstack.ConversationIsolation.setup_isolation()
   end
 
   @doc """

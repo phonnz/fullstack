@@ -16,6 +16,9 @@ defmodule Fullstack.JidoMarketAgents.MessageBufferTest do
   # `unique_user/0` / `unique_conversation/0`.
   use ExUnit.Case, async: false
 
+  # Conversations started here run under the shared ConversationSupervisor.
+  setup {Fullstack.ConversationIsolation, :setup_isolation}
+
   alias Fullstack.JidoMarketAgents.Conversation
   alias Fullstack.JidoMarketAgents.MessageBuffer
   alias Fullstack.JidoMarketAgents.MessageBufferSupervisor
