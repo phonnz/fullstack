@@ -54,13 +54,6 @@ defmodule FullstackWeb.Router do
 
       live "/business-discovery", BusinessDiscoveryLive.Index, :index
 
-      live "/urls", UrlLive.Index, :index
-      live "/urls/new", UrlLive.Index, :new
-      live "/urls/:id/edit", UrlLive.Index, :edit
-
-      live "/urls/:id", UrlLive.Show, :show
-      live "/urls/:id/show/edit", UrlLive.Show, :edit
-
       live "/", HomeLive.Index, :index
     end
 
@@ -187,6 +180,15 @@ defmodule FullstackWeb.Router do
       live "/devices/:id/edit", DeviceLive.Index, :edit
       live "/devices/:id", DeviceLive.Show, :show
       live "/devices/:id/show/edit", DeviceLive.Show, :edit
+
+      # Short-link management. Following a short link stays public through
+      # `get "/u/:key"` and the `live "/:key"` catch-all; only creating,
+      # editing and deleting where a link points is admin work.
+      live "/urls", UrlLive.Index, :index
+      live "/urls/new", UrlLive.Index, :new
+      live "/urls/:id/edit", UrlLive.Index, :edit
+      live "/urls/:id", UrlLive.Show, :show
+      live "/urls/:id/show/edit", UrlLive.Show, :edit
     end
   end
 

@@ -1,7 +1,7 @@
 <.header>
   Listing Ulrs
   <:actions>
-    <.link patch={~p"/urls/new"}>
+    <.link patch={~p"/admin/urls/new"}>
       <.button>New Url</.button>
     </.link>
   </:actions>
@@ -10,7 +10,7 @@
 <.table
   id="ulrs"
   rows={@streams.ulrs}
-  row_click={fn {_id, url} -> JS.navigate(~p"/urls/#{url}") end}
+  row_click={fn {_id, url} -> JS.navigate(~p"/admin/urls/#{url}") end}
   row_label={fn {_id, url} -> "View short URL #{url.origin}" end}
 >
   <:col :let={{_id, url}} label="Origin"><%= url.origin %></:col>
@@ -18,9 +18,9 @@
   <:col :let={{_id, url}} label="Visit count"><%= url.visit_count %></:col>
   <:action :let={{_id, url}}>
     <div class="sr-only">
-      <.link navigate={~p"/urls/#{url}"}>Show</.link>
+      <.link navigate={~p"/admin/urls/#{url}"}>Show</.link>
     </div>
-    <.link patch={~p"/urls/#{url}/edit"}>Edit</.link>
+    <.link patch={~p"/admin/urls/#{url}/edit"}>Edit</.link>
   </:action>
   <:action :let={{id, url}}>
     <.link
@@ -32,13 +32,18 @@
   </:action>
 </.table>
 
-<.modal :if={@live_action in [:new, :edit]} id="url-modal" show on_cancel={JS.patch(~p"/urls")}>
+<.modal
+  :if={@live_action in [:new, :edit]}
+  id="url-modal"
+  show
+  on_cancel={JS.patch(~p"/admin/urls")}
+>
   <.live_component
     module={FullstackWeb.UrlLive.FormComponent}
     id={@url.id || :new}
     title={@page_title}
     action={@live_action}
     url={@url}
-    patch={~p"/urls"}
+    patch={~p"/admin/urls"}
   />
 </.modal>
