@@ -95,32 +95,12 @@ defmodule Fullstack.JidoMarketAgentsTest do
   end
 
   setup do
-    supervisor = Fullstack.JidoMarketAgents.ConversationSupervisor
-
-    existing =
-      supervisor |> DynamicSupervisor.which_children() |> Enum.map(&elem(&1, 1)) |> MapSet.new()
-
     config = Application.get_env(:fullstack, Fullstack.JidoMarketAgents, [])
 
-    on_exit(fn ->
-      for {_, pid, _, _} <- DynamicSupervisor.which_children(supervisor),
-          is_pid(pid),
-          not MapSet.member?(existing, pid) do
-        monitor = Process.monitor(pid)
-        DynamicSupervisor.terminate_child(supervisor, pid)
-
-        receive do
-          {:DOWN, ^monitor, :process, ^pid, _} -> :ok
-        after
-          1_000 -> flunk("Conversation fixture did not terminate")
-        end
-      end
-
-      # Linked provider work has stopped before the global backend is restored.
-      Application.put_env(:fullstack, Fullstack.JidoMarketAgents, config)
-    end)
-
-    :ok
+    # on_exit callbacks run in reverse order: the conversations (and their
+    # linked provider work) stop before the global backend is restored.
+    on_exit(fn -> Application.put_env(:fullstack, Fullstack.JidoMarketAgents, config) end)
+    Fullstack.ConversationIsolation.setup_isolation()
   end
 
   defp stub_mimo(responses, message, content) do

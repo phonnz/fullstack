@@ -12,6 +12,9 @@ defmodule Fullstack.JidoMarketAgents.RateLimiterTest do
   # limiter's ETS table or cooldown maps.
   use ExUnit.Case, async: false
 
+  # Conversations started here run under the shared ConversationSupervisor.
+  setup {Fullstack.ConversationIsolation, :setup_isolation}
+
   alias Fullstack.JidoMarketAgents.Conversation
   alias Fullstack.JidoMarketAgents.RateLimiter
 

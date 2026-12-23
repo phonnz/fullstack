@@ -135,7 +135,17 @@ defmodule Fullstack.JidoMarketAgents.ConversationRehydrationTest do
   # supervisor's automatic respawn), rather than calling `ensure_started`
   # again ourselves — a manual call would race the supervisor's own
   # restart and can observe `{:error, {:already_started, pid}}`.
+  #
+  # The conversation is suspended before the kill. It is the only process of
+  # the pipeline that touches the database (stage tasks only call the LLM
+  # backend), and killing it in the middle of a query makes Postgrex drop the
+  # test's shared sandbox connection. Every restart then fails in `init/1`
+  # with `DBConnection.OwnershipError` within a millisecond, the supervisor
+  # exceeds its restart intensity and dies, and the conversation is never
+  # restarted. `:sys.suspend/1` returns only between callbacks, so the kill
+  # can never land mid-query.
   defp kill_and_await_restart(id, old_pid, timeout \\ 2_000) do
+    :ok = :sys.suspend(old_pid)
     ref = Process.monitor(old_pid)
     Process.exit(old_pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^old_pid, :killed}, timeout
