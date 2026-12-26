@@ -26,7 +26,10 @@ defmodule Fullstack.JidoMarketAgents.Conversations.Message do
 
     belongs_to :conversation, Fullstack.JidoMarketAgents.Conversations.Record
 
-    timestamps(updated_at: false)
+    # Microseconds, because messages are listed in `inserted_at` order and a
+    # turn saves the user's message and the assistant's reply in the same
+    # second. Whole seconds would tie, leaving their order up to Postgres.
+    timestamps(type: :naive_datetime_usec, updated_at: false)
   end
 
   @doc """
