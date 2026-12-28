@@ -3,6 +3,8 @@ defmodule FullstackWeb.Public.FibonacciLive.Index do
   alias Fullstack.Algos.FastFib
   alias Fullstack.Servers.Fibonacci.Fibonacci
 
+  @max_n 1000
+
   @impl true
   def mount(_params, _session, socket) do
     Process.flag(:trap_exit, true)
@@ -150,48 +152,13 @@ defmodule FullstackWeb.Public.FibonacciLive.Index do
   def handle_event("compute", %{"option" => option, "value" => value} = _params, socket)
       when option in ["simple", "both", "memoized", "fast"] and
              value not in [nil, ""] do
-    pid_from = self()
+    case parse_n(value) do
+      {:ok, _n} ->
+        {:noreply, compute(option, value, socket)}
 
-    socket =
-      case option do
-        "simple" ->
-          {:ok, task} =
-            Task.start_link(fn ->
-              Fibonacci.fib(value, pid_from)
-            end)
-
-          socket
-          |> assign(:messages, [])
-          |> assign(:task, task)
-
-        "both" ->
-          {:ok, task} =
-            Task.start_link(fn ->
-              Fibonacci.fib(value, pid_from)
-            end)
-
-          {:ok, task_m} = Task.start_link(fn -> Fibonacci.fibm(pid_from, value) end)
-
-          socket
-          |> assign(:messages, [])
-          |> assign(:memo_messages, [])
-          |> assign(:task, task)
-          |> assign(:task_m, task_m)
-          |> assign(:fast_fib, FastFib.fib(String.to_integer(value)))
-
-        "memoized" ->
-          {:ok, task_m} = Task.start_link(fn -> Fibonacci.fibm(pid_from, value) end)
-
-          socket
-          |> assign(:memo_messages, [])
-          |> assign(:task_m, task_m)
-
-        "fast" ->
-          socket
-          |> assign(:fast_fib, FastFib.fib(String.to_integer(value)))
-      end
-
-    {:noreply, socket}
+      :error ->
+        {:noreply, put_flash(socket, :error, "Enter a whole number from 0 to #{@max_n}")}
+    end
   end
 
   def handle_event("cancel", _, socket) do
@@ -205,5 +172,57 @@ defmodule FullstackWeb.Public.FibonacciLive.Index do
       |> put_flash(:info, "Cancelled")
 
     {:noreply, socket}
+  end
+
+  # Anyone can submit this form, and every algorithm here grows with n:
+  # negative values never reach a base case, and large ones build huge
+  # integers or deep recursion. Only whole numbers in 0..@max_n get through.
+  defp parse_n(value) do
+    case Integer.parse(value) do
+      {n, ""} when n in 0..@max_n -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  defp compute(option, value, socket) do
+    pid_from = self()
+
+    case option do
+      "simple" ->
+        {:ok, task} =
+          Task.start_link(fn ->
+            Fibonacci.fib(value, pid_from)
+          end)
+
+        socket
+        |> assign(:messages, [])
+        |> assign(:task, task)
+
+      "both" ->
+        {:ok, task} =
+          Task.start_link(fn ->
+            Fibonacci.fib(value, pid_from)
+          end)
+
+        {:ok, task_m} = Task.start_link(fn -> Fibonacci.fibm(pid_from, value) end)
+
+        socket
+        |> assign(:messages, [])
+        |> assign(:memo_messages, [])
+        |> assign(:task, task)
+        |> assign(:task_m, task_m)
+        |> assign(:fast_fib, FastFib.fib(String.to_integer(value)))
+
+      "memoized" ->
+        {:ok, task_m} = Task.start_link(fn -> Fibonacci.fibm(pid_from, value) end)
+
+        socket
+        |> assign(:memo_messages, [])
+        |> assign(:task_m, task_m)
+
+      "fast" ->
+        socket
+        |> assign(:fast_fib, FastFib.fib(String.to_integer(value)))
+    end
   end
 end
